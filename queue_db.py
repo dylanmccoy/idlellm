@@ -182,7 +182,7 @@ class QueueDB:
                 UPDATE jobs
                 SET status = 'cancelled', updated_at = ?, finished_at = COALESCE(finished_at, ?),
                     wait_reason = NULL
-                WHERE status IN ('running', 'cancel_requested') AND cancel_requested = 1
+                WHERE status IN ('queued', 'running', 'cancel_requested') AND cancel_requested = 1
                 """,
                 (now, now),
             )

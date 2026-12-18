@@ -168,9 +168,12 @@ class WorkerStateMachineTests(unittest.IsolatedAsyncioTestCase):
 
                 # Simulate late backend completion write after cancel
                 self.assertFalse(proxy.db.mark_completed(job_id, {"late": True}))
+                await asyncio.sleep(0.05)
                 job = proxy.db.get_job(job_id)
                 self.assertEqual(job.status, "cancelled")  # type: ignore[union-attr]
                 self.assertIsNone(job.result)  # type: ignore[union-attr]
+                self.assertIsNone(proxy._current_job_id)
+                self.assertEqual(len(self.backend.requests), 1)
 
     async def test_group_cancel_scoped_to_client_and_group(self) -> None:
         proxy = self._make_proxy()
@@ -188,10 +191,35 @@ class WorkerStateMachineTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(data["cancelled_count"], 2)
                     self.assertEqual(set(data["cancelled_job_ids"]), {j_g1_a.id, j_g1_b.id})
 
+                async with session.delete(
+                    f"{base_url}/queue/groups/g1",
+                    data="{bad-json",
+                    headers={"Content-Type": "application/json"},
+                ) as bad_resp:
+                    self.assertEqual(bad_resp.status, 400)
+
             self.assertEqual(proxy.db.get_job(j_g1_a.id).status, "cancelled")  # type: ignore[union-attr]
             self.assertEqual(proxy.db.get_job(j_g1_b.id).status, "cancelled")  # type: ignore[union-attr]
             self.assertEqual(proxy.db.get_job(j_g2.id).status, "queued")  # type: ignore[union-attr]
             self.assertEqual(proxy.db.get_job(j_other_client.id).status, "queued")  # type: ignore[union-attr]
+
+    async def test_queued_cancel_requested_recovered_on_startup(self) -> None:
+        from queue_db import QueueDB
+
+        db_path = self.tmp.name + "/cancel-queued.db"
+        db1 = QueueDB(db_path)
+        job = db1.enqueue("/v1/chat/completions", {"messages": []}, client="c1")
+        db1._conn.execute("UPDATE jobs SET cancel_requested = 1 WHERE id = ?", (job.id,))
+        db1._conn.commit()
+        db1.close()
+
+        db2 = QueueDB(db_path)
+        try:
+            recovered = db2.get_job(job.id)
+            self.assertEqual(recovered.status, "cancelled")  # type: ignore[union-attr]
+            self.assertIsNone(db2.dequeue_next())
+        finally:
+            db2.close()
 
 
 if __name__ == "__main__":

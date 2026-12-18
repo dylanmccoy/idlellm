@@ -224,6 +224,27 @@ class LocalAIProxy:
                 if current is None or current.status in ("completed", "failed", "cancelled"):
                     self._wake_waiter(job.id)
 
+    def _queue_wait_timeout(self) -> float:
+        return self.cfg["queue"].get(
+            "queue_wait_timeout_seconds",
+            self.cfg["queue"].get("request_timeout_seconds", 1800),
+        )
+
+    @staticmethod
+    async def _emit_stream_error(resp: web.StreamResponse, code: str, message: str) -> None:
+        err_event = {
+            "error": {
+                "code": code,
+                "message": message,
+                "retryable": False,
+            }
+        }
+        try:
+            await resp.write(f"data: {json.dumps(err_event)}\n\n".encode("utf-8"))
+            await resp.write_eof()
+        except Exception:
+            pass
+
     async def _execute_job(self, job: QueueJob) -> None:
         srv_cfg = self.cfg["server"]
         exec_timeout = self.cfg["queue"].get("execution_timeout_seconds", 600)
@@ -240,105 +261,124 @@ class LocalAIProxy:
 
         stream_entry = self._stream_waiters.get(job.id)
         if stream_entry is not None:
-            done_future, resp = stream_entry
-            payload["stream"] = True
-            bytes_emitted = False
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.post(
-                        url,
-                        json=payload,
-                        timeout=aiohttp.ClientTimeout(total=exec_timeout),
-                    ) as backend_resp:
-                        if backend_resp.status != 200:
-                            err_text = await backend_resp.text()
-                            self.db.mark_failed(
-                                job.id,
-                                f"backend HTTP {backend_resp.status}: {err_text}",
-                                error_code="backend_http_error",
-                                error_retryable=False,
-                            )
-                            self.db.record_attempt_end(
-                                attempt_id,
-                                "failed",
-                                error_code="backend_http_error",
-                                error_message=err_text,
-                            )
-                            if not done_future.done():
-                                done_future.set_exception(RuntimeError(err_text))
-                            return
-                        async for chunk in backend_resp.content.iter_any():
-                            bytes_emitted = True
-                            await resp.write(chunk)
-                        await resp.write_eof()
-                        self.db.mark_completed(job.id, {"streamed": True})
-                        self.db.record_attempt_end(attempt_id, "completed")
-                        if not done_future.done():
-                            done_future.set_result(None)
-                        return
-            except asyncio.CancelledError:
-                self.db.mark_cancelled(job.id, "cancelled while streaming")
-                self.db.record_attempt_end(attempt_id, "cancelled", error_code="cancelled")
-                if not done_future.done():
-                    done_future.set_exception(asyncio.CancelledError())
-                raise
-            except Exception as exc:
-                if self.governor.effective_state == "paused":
-                    wait_reason = self._classify_preemption_reason()
-                    if bytes_emitted:
-                        err_event = {
-                            "error": {
-                                "code": "stream_interrupted",
-                                "message": f"Stream interrupted after output began ({wait_reason})",
-                                "retryable": False,
-                            }
-                        }
-                        try:
-                            await resp.write(f"data: {json.dumps(err_event)}\n\n".encode("utf-8"))
-                            await resp.write_eof()
-                        except Exception:
-                            pass
-                        self.db.mark_failed(
+            await self._execute_stream_attempt(job, attempt_id, url, payload, exec_timeout, stream_entry)
+            return
+        await self._execute_non_stream_attempt(job, attempt_id, url, payload, exec_timeout)
+
+    async def _execute_stream_attempt(
+        self,
+        job: QueueJob,
+        attempt_id: int,
+        url: str,
+        payload: dict[str, Any],
+        exec_timeout: float,
+        stream_entry: tuple[asyncio.Future[None], web.StreamResponse],
+    ) -> None:
+        done_future, resp = stream_entry
+        payload["stream"] = True
+        bytes_emitted = False
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    url,
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=exec_timeout),
+                ) as backend_resp:
+                    if backend_resp.status != 200:
+                        err_text = await backend_resp.text()
+                        failed = self.db.mark_failed(
                             job.id,
-                            f"stream interrupted after bytes emitted ({wait_reason})",
-                            error_code="stream_interrupted",
+                            f"backend HTTP {backend_resp.status}: {err_text}",
+                            error_code="backend_http_error",
                             error_retryable=False,
                         )
                         self.db.record_attempt_end(
                             attempt_id,
-                            "failed",
-                            error_code="stream_interrupted",
-                            error_message=str(exc),
+                            "failed" if failed else "cancelled",
+                            error_code="backend_http_error" if failed else "cancelled",
+                            error_message=err_text,
                         )
-                    else:
-                        requeued = self.db.requeue(
-                            job.id,
-                            "preempted before stream output",
-                            wait_reason=wait_reason,
-                        )
-                        outcome = "preempted" if requeued else "cancelled"
-                        self.db.record_attempt_end(attempt_id, outcome, error_code=wait_reason, error_message=str(exc))
-                else:
-                    code = "stream_interrupted" if bytes_emitted else "backend_error"
-                    if bytes_emitted:
-                        err_event = {
-                            "error": {
-                                "code": code,
-                                "message": str(exc),
-                                "retryable": False,
-                            }
-                        }
-                        try:
-                            await resp.write(f"data: {json.dumps(err_event)}\n\n".encode("utf-8"))
-                            await resp.write_eof()
-                        except Exception:
-                            pass
-                    self.db.mark_failed(job.id, str(exc), error_code=code, error_retryable=False)
-                    self.db.record_attempt_end(attempt_id, "failed", error_code=code, error_message=str(exc))
+                        if not done_future.done():
+                            done_future.set_exception(RuntimeError(err_text))
+                        return
+                    async for chunk in backend_resp.content.iter_any():
+                        bytes_emitted = True
+                        await resp.write(chunk)
+                    await resp.write_eof()
+                    completed = self.db.mark_completed(job.id, {"streamed": True})
+                    self.db.record_attempt_end(attempt_id, "completed" if completed else "cancelled")
+                    if not done_future.done():
+                        done_future.set_result(None)
+                    return
+        except asyncio.CancelledError:
+            self.db.mark_cancelled(job.id, "cancelled while streaming")
+            self.db.record_attempt_end(attempt_id, "cancelled", error_code="cancelled")
+            await self._emit_stream_error(resp, "cancelled", "Job cancelled while streaming")
+            if not done_future.done():
+                done_future.set_result(None)
+            raise
+        except Exception as exc:
+            if self.governor.effective_state == "paused":
+                wait_reason = self._classify_preemption_reason()
+                if bytes_emitted:
+                    await self._emit_stream_error(
+                        resp,
+                        "stream_interrupted",
+                        f"Stream interrupted after output began ({wait_reason})",
+                    )
+                    failed = self.db.mark_failed(
+                        job.id,
+                        f"stream interrupted after bytes emitted ({wait_reason})",
+                        error_code="stream_interrupted",
+                        error_retryable=False,
+                    )
+                    self.db.record_attempt_end(
+                        attempt_id,
+                        "failed" if failed else "cancelled",
+                        error_code="stream_interrupted" if failed else "cancelled",
+                        error_message=str(exc),
+                    )
+                    if not done_future.done():
+                        done_future.set_exception(exc)
+                    return
+
+                requeued = self.db.requeue(
+                    job.id,
+                    "preempted before stream output",
+                    wait_reason=wait_reason,
+                )
+                if requeued:
+                    self.db.record_attempt_end(attempt_id, "preempted", error_code=wait_reason, error_message=str(exc))
+                    # Keep done_future unresolved so the streaming waiter survives retry.
+                    return
+                self.db.mark_cancelled(job.id, "cancelled during preemption")
+                self.db.record_attempt_end(attempt_id, "cancelled", error_code="cancelled")
+                await self._emit_stream_error(resp, "cancelled", "Job cancelled during preemption")
                 if not done_future.done():
-                    done_future.set_exception(exc)
+                    done_future.set_result(None)
                 return
 
+            code = "stream_interrupted" if bytes_emitted else "backend_error"
+            if bytes_emitted:
+                await self._emit_stream_error(resp, code, str(exc))
+            failed = self.db.mark_failed(job.id, str(exc), error_code=code, error_retryable=False)
+            self.db.record_attempt_end(
+                attempt_id,
+                "failed" if failed else "cancelled",
+                error_code=code if failed else "cancelled",
+                error_message=str(exc),
+            )
+            if not done_future.done():
+                done_future.set_exception(exc)
+
+    async def _execute_non_stream_attempt(
+        self,
+        job: QueueJob,
+        attempt_id: int,
+        url: str,
+        payload: dict[str, Any],
+        exec_timeout: float,
+    ) -> None:
         payload["stream"] = False
         try:
             async with aiohttp.ClientSession() as session:
@@ -353,7 +393,7 @@ class LocalAIProxy:
                         completed = self.db.mark_completed(job.id, data)
                         self.db.record_attempt_end(attempt_id, "completed" if completed else "cancelled")
                         return
-                    self.db.mark_failed(
+                    failed = self.db.mark_failed(
                         job.id,
                         f"backend HTTP {backend_resp.status}: {text}",
                         error_code="backend_http_error",
@@ -361,8 +401,8 @@ class LocalAIProxy:
                     )
                     self.db.record_attempt_end(
                         attempt_id,
-                        "failed",
-                        error_code="backend_http_error",
+                        "failed" if failed else "cancelled",
+                        error_code="backend_http_error" if failed else "cancelled",
                         error_message=text,
                     )
         except asyncio.CancelledError:
@@ -392,8 +432,11 @@ class LocalAIProxy:
             failure_count = self.db.count_failure_attempts(job.id)
             max_retries = self.cfg["queue"].get("max_retries", 1)
             if failure_count <= max_retries:
-                log.warning("Job %s transient error (%s); requeuing (failure %d/%d).", job.id[:8], exc, failure_count, max_retries)
-                self.db.requeue(job.id, str(exc), wait_reason="retry_backoff")
+                requeued = self.db.requeue(job.id, str(exc), wait_reason="retry_backoff")
+                if requeued:
+                    log.warning("Job %s transient error (%s); requeuing (failure %d/%d).", job.id[:8], exc, failure_count, max_retries)
+                else:
+                    self.db.mark_cancelled(job.id, "cancelled during retry")
             else:
                 self.db.mark_failed(job.id, str(exc), error_code="backend_error", error_retryable=True)
 
@@ -453,17 +496,12 @@ class LocalAIProxy:
             self._stream_waiters[job.id] = (done_future, resp)
             self.notify_work()
             try:
-                timeout = self.cfg["queue"].get(
-                    "queue_wait_timeout_seconds",
-                    self.cfg["queue"].get("request_timeout_seconds", 1800),
-                )
-                await asyncio.wait_for(done_future, timeout=timeout)
+                await asyncio.wait_for(done_future, timeout=self._queue_wait_timeout())
             except asyncio.TimeoutError:
                 self.db.request_cancel(job.id, "queue wait timeout")
                 self._abort_if_current(job.id)
-                await resp.write(b'data: {"error":"queue timeout"}\n\n')
-                await resp.write_eof()
-            except Exception:
+                await self._emit_stream_error(resp, "queue_timeout", "Timed out waiting in idlellm queue")
+            except (Exception, asyncio.CancelledError):
                 pass
             finally:
                 self._stream_waiters.pop(job.id, None)
@@ -473,12 +511,8 @@ class LocalAIProxy:
         self._job_waiters[job.id] = waiter
         self.notify_work()
 
-        timeout = self.cfg["queue"].get(
-            "queue_wait_timeout_seconds",
-            self.cfg["queue"].get("request_timeout_seconds", 1800),
-        )
         try:
-            await asyncio.wait_for(waiter.wait(), timeout=timeout)
+            await asyncio.wait_for(waiter.wait(), timeout=self._queue_wait_timeout())
         except asyncio.TimeoutError:
             self._job_waiters.pop(job.id, None)
             self.db.request_cancel(job.id, "queue wait timeout")
@@ -630,10 +664,14 @@ class LocalAIProxy:
         if not client and request.can_read_body:
             try:
                 body = await request.json()
-                if isinstance(body, dict) and isinstance(body.get("client"), str):
-                    client = body["client"]
             except Exception:
-                pass
+                return web.json_response({"error": "Invalid JSON body"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "Request body must be a JSON object"}, status=400)
+            if "client" in body and body["client"] is not None:
+                if not isinstance(body["client"], str):
+                    return web.json_response({"error": "client must be a string"}, status=400)
+                client = body["client"]
         norm_client = client or "legacy"
         cancelled_ids = self.db.cancel_group(norm_client, group_id)
         for job_id in cancelled_ids:
