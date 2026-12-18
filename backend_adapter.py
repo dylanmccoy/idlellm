@@ -95,25 +95,12 @@ class DirectBackendAdapter(BackendAdapter):
 
     def unload_sync(self) -> None:
         proc = self.proc
+        log_file = self._log_file
         self.proc = None
+        self._log_file = None
         self.active_profile = None
         self.active_alias = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=3)
-                except Exception:
-                    pass
-        if self._log_file is not None:
-            try:
-                self._log_file.close()
-            except Exception:
-                pass
-            self._log_file = None
+        _terminate_process_tree_and_close(proc, log_file)
 
     async def unload(self) -> None:
         async with self._proc_lock:
@@ -196,10 +183,62 @@ class DirectBackendAdapter(BackendAdapter):
             return False
 
 
+def _terminate_process_tree_and_close(proc: Any, log_file: Any) -> None:
+    """Terminate a backend subprocess and any recursive children, then close log_file."""
+    if proc is not None and proc.poll() is None:
+        children: list[psutil.Process] = []
+        try:
+            parent = psutil.Process(proc.pid)
+            children = parent.children(recursive=True)
+        except (psutil.NoSuchProcess, psutil.AccessDenied, Exception):
+            children = []
+        for child in children:
+            try:
+                child.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        try:
+            proc.terminate()
+            proc.wait(timeout=5)
+        except Exception:
+            try:
+                proc.kill()
+                proc.wait(timeout=3)
+            except Exception:
+                pass
+        for child in children:
+            try:
+                if child.is_running():
+                    child.kill()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+    if log_file is not None:
+        try:
+            log_file.close()
+        except Exception:
+            pass
+
+
+def _apply_windows_priority(pid: int | None, priority_name: str, *, include_children: bool = False) -> None:
+    if pid is None or priority_name not in PRIORITY_MAP:
+        return
+    try:
+        proc = psutil.Process(pid)
+        proc.nice(PRIORITY_MAP[priority_name])
+        if include_children:
+            for child in proc.children(recursive=True):
+                try:
+                    child.nice(PRIORITY_MAP[priority_name])
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+    except Exception as exc:
+        log.debug("Unable to set process priority (%s) on pid=%s: %s", priority_name, pid, exc)
+
+
 def render_router_preset_ini(cfg: dict[str, Any]) -> str:
     """Render an INI preset file for `llama-server --models-preset`."""
     lines: list[str] = []
-    for profile, m_cfg in cfg.get("models", {}).items():
+    for m_cfg in cfg.get("models", {}).values():
         alias = m_cfg["alias"]
         lines.append(f"[{alias}]")
         lines.append(f"model = {m_cfg['path']}")
@@ -211,14 +250,19 @@ def render_router_preset_ini(cfg: dict[str, Any]) -> str:
         lines.append(f"load-mode = {m_cfg.get('load_mode', 'none')}")
         lines.append(f"threads = {m_cfg['threads']}")
         lines.append(f"parallel = {m_cfg.get('parallel', 1)}")
-        if m_cfg.get("jinja", True):
-            lines.append("jinja = true")
+        jinja_val = m_cfg.get("jinja", True)
+        lines.append(f"jinja = {'true' if jinja_val else 'false'}")
         extra = m_cfg.get("extra_args") or []
         i = 0
         while i < len(extra):
             tok = str(extra[i])
             if tok.startswith("--"):
                 key = tok[2:]
+                if "=" in key:
+                    k, v = key.split("=", 1)
+                    lines.append(f"{k} = {v}")
+                    i += 1
+                    continue
                 if i + 1 < len(extra) and not str(extra[i + 1]).startswith("--"):
                     lines.append(f"{key} = {extra[i + 1]}")
                     i += 2
@@ -227,15 +271,6 @@ def render_router_preset_ini(cfg: dict[str, Any]) -> str:
             i += 1
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
-
-
-def _apply_windows_priority(pid: int | None, priority_name: str) -> None:
-    if pid is None or priority_name not in PRIORITY_MAP:
-        return
-    try:
-        psutil.Process(pid).nice(PRIORITY_MAP[priority_name])
-    except Exception as exc:
-        log.debug("Unable to set process priority (%s) on pid=%s: %s", priority_name, pid, exc)
 
 
 class RouterBackendAdapter(BackendAdapter):
@@ -364,14 +399,17 @@ class RouterBackendAdapter(BackendAdapter):
 
             alias = m_cfg["alias"]
             if self.active_alias and self.active_alias != alias:
-                await self._post_unload(self.active_alias)
+                unloaded = await self._post_unload(self.active_alias)
                 self.active_profile = None
                 self.active_alias = None
+                if not unloaded:
+                    log.warning("Router unload API failed during switch; restarting router process.")
+                    await asyncio.to_thread(self.unload_sync)
+                    if not await self._ensure_router_running():
+                        return False
 
-            _apply_windows_priority(
-                self.proc.pid if self.proc is not None else None,
-                m_cfg.get("process_priority", "normal"),
-            )
+            priority_name = m_cfg.get("process_priority", "normal")
+            _apply_windows_priority(self.proc.pid if self.proc is not None else None, priority_name)
 
             load_url = f"{self._base_url()}/models/load"
             try:
@@ -383,11 +421,18 @@ class RouterBackendAdapter(BackendAdapter):
                     ) as resp:
                         if resp.status != 200:
                             log.error("Router /models/load failed (%s): %s", resp.status, await resp.text())
+                            await asyncio.to_thread(self.unload_sync)
                             return False
             except Exception as exc:
                 log.error("Router /models/load error for %s: %s", alias, exc)
+                await asyncio.to_thread(self.unload_sync)
                 return False
 
+            _apply_windows_priority(
+                self.proc.pid if self.proc is not None else None,
+                priority_name,
+                include_children=True,
+            )
             self.active_profile = profile
             self.active_alias = alias
             return True
@@ -405,25 +450,12 @@ class RouterBackendAdapter(BackendAdapter):
 
     def unload_sync(self) -> None:
         proc = self.proc
+        log_file = self._log_file
         self.proc = None
+        self._log_file = None
         self.active_profile = None
         self.active_alias = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=3)
-                except Exception:
-                    pass
-        if self._log_file is not None:
-            try:
-                self._log_file.close()
-            except Exception:
-                pass
-            self._log_file = None
+        _terminate_process_tree_and_close(proc, log_file)
 
 
 def create_backend_adapter(cfg: dict[str, Any]) -> BackendAdapter:

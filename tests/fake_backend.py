@@ -113,6 +113,20 @@ class FakeLlamaBackend:
         return web.json_response({"data": []})
 
     async def _handle_models_noop(self, request: web.Request) -> web.Response:
+        try:
+            payload = await request.json()
+        except (json.JSONDecodeError, ContentTypeError, UnicodeDecodeError):
+            payload = None
+        self.requests.append(
+            RecordedRequest(
+                method=request.method,
+                path=request.path,
+                payload=payload,
+                headers=dict(request.headers),
+                started_at=time.monotonic(),
+                finished_at=time.monotonic(),
+            )
+        )
         return web.json_response({"status": "ok"})
 
     async def _handle_chat_completions(self, request: web.Request) -> web.StreamResponse:

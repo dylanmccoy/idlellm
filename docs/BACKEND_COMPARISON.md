@@ -27,7 +27,7 @@ Companion spec: [SPEC.md](file:///d:/idlellm/docs/SPEC.md) (Section 6)
 | Cold-load interrupt -> VRAM baseline (s) | TBD | TBD | Pending idle GPU window |
 | Generation interrupt -> VRAM baseline (s) | TBD | TBD | Pending idle GPU window |
 | Orphan process count | TBD (target: 0) | TBD (target: 0) | Pending idle GPU window |
-| Lost / duplicate jobs | 0 (fake backend) | 0 (fake backend) | Live run pending |
+| Lost / duplicate jobs | 0 (fake backend) | Not yet tested | Live run pending |
 | Resume latency after cooldown (s) | TBD | TBD | Pending idle GPU window |
 | No auto-load while paused | N/A (process stopped) | TBD (`--no-models-autoload`) | Pending idle GPU window |
 | Low profile `below_normal` priority | Verified on spawn (`creationflags`) | Verified via mocked `psutil` | Live check pending |
