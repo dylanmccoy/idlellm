@@ -19,6 +19,7 @@ from aiohttp import web
 import yaml
 
 from governor import ResourceGovernor
+from model_registry import ModelPolicyError, ModelRegistry
 from queue_db import IdempotencyConflictError, QueueDB, QueueJob
 
 log = logging.getLogger("idlellm.server")
@@ -111,6 +112,7 @@ class LocalAIProxy:
         self.cfg = cfg
         self.db = QueueDB(cfg["server"]["db_path"])
         self.governor = ResourceGovernor(cfg)
+        self.model_registry = ModelRegistry(cfg)
         self._stop_event = asyncio.Event()
         self._work_event = asyncio.Event()
         self._job_waiters: dict[str, asyncio.Event] = {}
@@ -203,8 +205,30 @@ class LocalAIProxy:
                 await self.governor.wait_for_state_change(timeout=2.0)
                 continue
 
-            job = self.db.dequeue_next()
+            queued = self.db.list_queued_jobs()
+            job = None
+            for candidate in queued:
+                action, reason = self.model_registry.check_dispatch_eligibility(
+                    model_policy=candidate.model_policy,
+                    resolved_model=candidate.resolved_model,
+                    model_revision=candidate.model_revision,
+                    active_alias=self.governor.active_alias,
+                )
+                if action == "fail_missing":
+                    self.db.mark_failed(
+                        candidate.id,
+                        reason or "model_revision_missing",
+                        error_code="model_revision_missing",
+                        error_retryable=False,
+                    )
+                    self._wake_waiter(candidate.id)
+                    continue
+                if action == "run":
+                    job = self.db.claim_job(candidate.id)
+                    if job is not None:
+                        break
             if job is None:
+                await self.governor.wait_for_state_change(timeout=1.0)
                 continue
 
             self._current_job_id = job.id
@@ -250,20 +274,23 @@ class LocalAIProxy:
         exec_timeout = self.cfg["queue"].get("execution_timeout_seconds", 600)
         url = f"http://{srv_cfg['backend_host']}:{srv_cfg['backend_port']}{job.endpoint}"
         payload = dict(job.payload)
-        if self.governor.active_alias:
-            payload["model"] = self.governor.active_alias
+        target_model = job.resolved_model or self.governor.active_alias
+        if target_model:
+            payload["model"] = target_model
 
         attempt_id = self.db.record_attempt_start(
             job.id,
             job.attempts,
             model_revision=job.model_revision,
+            runtime_build=self.model_registry.runtime_build,
         )
+        t0 = time.monotonic()
 
         stream_entry = self._stream_waiters.get(job.id)
         if stream_entry is not None:
-            await self._execute_stream_attempt(job, attempt_id, url, payload, exec_timeout, stream_entry)
+            await self._execute_stream_attempt(job, attempt_id, url, payload, exec_timeout, stream_entry, t0)
             return
-        await self._execute_non_stream_attempt(job, attempt_id, url, payload, exec_timeout)
+        await self._execute_non_stream_attempt(job, attempt_id, url, payload, exec_timeout, t0)
 
     async def _execute_stream_attempt(
         self,
@@ -273,6 +300,7 @@ class LocalAIProxy:
         payload: dict[str, Any],
         exec_timeout: float,
         stream_entry: tuple[asyncio.Future[None], web.StreamResponse],
+        started_monotonic: float,
     ) -> None:
         done_future, resp = stream_entry
         payload["stream"] = True
@@ -305,7 +333,14 @@ class LocalAIProxy:
                         bytes_emitted = True
                         await resp.write(chunk)
                     await resp.write_eof()
-                    completed = self.db.mark_completed(job.id, {"streamed": True})
+                    prov = self.model_registry.build_provenance(
+                        model_alias=payload.get("model"),
+                        model_revision=job.model_revision,
+                        payload=payload,
+                        backend_mode=self.governor.backend.mode,
+                        duration_ms=(time.monotonic() - started_monotonic) * 1000.0,
+                    )
+                    completed = self.db.mark_completed(job.id, {"streamed": True}, provenance=prov)
                     self.db.record_attempt_end(attempt_id, "completed" if completed else "cancelled")
                     if not done_future.done():
                         done_future.set_result(None)
@@ -378,6 +413,7 @@ class LocalAIProxy:
         url: str,
         payload: dict[str, Any],
         exec_timeout: float,
+        started_monotonic: float,
     ) -> None:
         payload["stream"] = False
         try:
@@ -390,8 +426,21 @@ class LocalAIProxy:
                     text = await backend_resp.text()
                     if backend_resp.status == 200:
                         data = json.loads(text)
-                        completed = self.db.mark_completed(job.id, data)
-                        self.db.record_attempt_end(attempt_id, "completed" if completed else "cancelled")
+                        prov = self.model_registry.build_provenance(
+                            model_alias=payload.get("model"),
+                            model_revision=job.model_revision,
+                            payload=payload,
+                            backend_mode=self.governor.backend.mode,
+                            duration_ms=(time.monotonic() - started_monotonic) * 1000.0,
+                            response_data=data,
+                        )
+                        completed = self.db.mark_completed(job.id, data, provenance=prov)
+                        self.db.record_attempt_end(
+                            attempt_id,
+                            "completed" if completed else "cancelled",
+                            timings=prov.get("timings"),
+                            token_counts=prov.get("token_counts"),
+                        )
                         return
                     failed = self.db.mark_failed(
                         job.id,
@@ -475,11 +524,22 @@ class LocalAIProxy:
         priority = int(request.headers.get("X-Queue-Priority", "0"))
         is_stream = bool(payload.get("stream", False))
 
+        try:
+            resolved = self.model_registry.resolve_policy(model_req, None)
+        except ModelPolicyError as exc:
+            return web.json_response(
+                {"error": {"code": exc.code, "message": str(exc)}},
+                status=exc.status,
+            )
+
         job = self.db.enqueue(
             endpoint="/v1/chat/completions",
             payload=payload,
             model_requested=model_req,
             priority=priority,
+            model_policy={"mode": resolved.mode} if resolved.mode != "auto" else None,
+            resolved_model=resolved.resolved_model,
+            model_revision=resolved.model_revision,
         )
 
         if is_stream:
@@ -574,6 +634,16 @@ class LocalAIProxy:
 
         model_req = str(payload.get("model") or "auto")
         try:
+            resolved = self.model_registry.resolve_policy(model_req, model_policy)
+        except ModelPolicyError as exc:
+            return web.json_response(
+                {"error": {"code": exc.code, "message": str(exc)}},
+                status=exc.status,
+            )
+        effective_policy = model_policy if model_policy is not None else (
+            {"mode": resolved.mode} if resolved.mode != "auto" else None
+        )
+        try:
             job, created = self.db.enqueue_with_status(
                 endpoint="/v1/chat/completions",
                 payload=payload,
@@ -583,7 +653,9 @@ class LocalAIProxy:
                 task=task,
                 group_id=group_id,
                 idempotency_key=idempotency_key,
-                model_policy=model_policy,
+                model_policy=effective_policy,
+                resolved_model=resolved.resolved_model,
+                model_revision=resolved.model_revision,
             )
         except IdempotencyConflictError as exc:
             return web.json_response(

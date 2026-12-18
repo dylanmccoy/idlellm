@@ -319,6 +319,40 @@ class QueueDB:
         )
         return job
 
+    def list_queued_jobs(self) -> list[QueueJob]:
+        """Return all non-cancelled queued jobs in priority/FIFO dispatch order."""
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT * FROM jobs
+                WHERE status = 'queued' AND cancel_requested = 0
+                ORDER BY priority DESC, created_at ASC
+                """
+            ).fetchall()
+        return [self._row_to_job(r) for r in rows]
+
+    def claim_job(self, job_id: str) -> QueueJob | None:
+        """Atomically transition a specific queued job to running."""
+        now = time.time()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                UPDATE jobs
+                SET status = 'running',
+                    updated_at = ?,
+                    started_at = COALESCE(started_at, ?),
+                    wait_reason = NULL,
+                    attempts = attempts + 1
+                WHERE id = ? AND status = 'queued' AND cancel_requested = 0
+                """,
+                (now, now, job_id),
+            )
+            self._conn.commit()
+            if cur.rowcount == 0:
+                return None
+            updated = self._conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return self._row_to_job(updated) if updated else None
+
     def dequeue_next(self) -> QueueJob | None:
         """Atomically claim the highest-priority oldest queued job."""
         now = time.time()

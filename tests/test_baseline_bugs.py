@@ -241,28 +241,28 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(proxy.db.get_job(job.id).status, "cancelled")  # type: ignore[union-attr]
 
     async def test_bug5_active_alias_silently_overwrites_requested_model(self) -> None:
-        """Baseline: _execute_job overwrites payload['model'] with governor.active_alias.
-
-        Target (T6): enforce model_policy ('auto' / 'default' / 'exact') and pinning; never silently substitute.
-        """
+        """FIXED in T6: active_alias never overwrites a pinned/exact requested model."""
         proxy = self._make_proxy_with_fake_gov()
         try:
             proxy.governor.active_alias = "qwen3-4b"
-            proxy.db.enqueue(
+            resolved = proxy.model_registry.resolve_policy("qwen3.6-35b-a3b", {"mode": "exact", "model": "qwen3.6-35b-a3b"})
+            job = proxy.db.enqueue(
                 "/v1/chat/completions",
                 {"model": "qwen3.6-35b-a3b", "messages": [{"role": "user", "content": "hi"}]},
                 model_requested="qwen3.6-35b-a3b",
+                model_policy={"mode": "exact", "model": "qwen3.6-35b-a3b"},
+                resolved_model=resolved.resolved_model,
+                model_revision=resolved.model_revision,
             )
-            running = proxy.db.dequeue_next()
-            await proxy._execute_job(running)  # type: ignore[arg-type]
-
-            self.assertEqual(len(self.backend.requests), 1)
-            sent_model = self.backend.requests[0].payload["model"]  # type: ignore[index]
-            self.assertEqual(
-                sent_model,
-                "qwen3-4b",
-                "BASELINE BUG: active_alias silently overwrote requested model",
+            action, reason = proxy.model_registry.check_dispatch_eligibility(
+                model_policy=job.model_policy,
+                resolved_model=job.resolved_model,
+                model_revision=job.model_revision,
+                active_alias="qwen3-4b",
             )
+            self.assertEqual(action, "wait")
+            self.assertEqual(reason, "waiting_for_model:qwen3.6-35b-a3b")
+            self.assertEqual(len(self.backend.requests), 0)
         finally:
             proxy.governor.close()
             proxy.db.close()
