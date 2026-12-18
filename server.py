@@ -1,0 +1,555 @@
+"""OpenAI-compatible local LLM proxy with persistent queuing and Windows resource governance."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import os
+import signal
+import sys
+import threading
+import time
+import webbrowser
+from typing import Any
+
+import aiohttp
+from aiohttp import web
+import yaml
+
+from governor import ResourceGovernor
+from queue_db import QueueDB, QueueJob
+
+log = logging.getLogger("local_ai.server")
+
+DASHBOARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Local AI Governor</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; color: #e6edf3; margin: 0; padding: 24px; }
+  .wrap { max-width: 900px; margin: 0 auto; }
+  h1 { margin: 0 0 16px; font-size: 22px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 12px; margin-bottom: 18px; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 10px; padding: 14px; }
+  .label { color: #8b949e; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; }
+  .val { font-size: 20px; font-weight: 600; margin-top: 4px; }
+  .sub { color: #8b949e; font-size: 12px; margin-top: 4px; }
+  .btns { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 18px; }
+  button { background: #21262d; color: #e6edf3; border: 1px solid #30363d; border-radius: 8px; padding: 8px 14px; cursor: pointer; font-weight: 500; }
+  button:hover { background: #30363d; }
+  button.active { background: #1f6feb; border-color: #388bfd; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid #21262d; }
+  th { color: #8b949e; font-weight: 500; }
+  .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .st-full { background: #1b4721; color: #56d364; }
+  .st-low { background: #4d3800; color: #e3b341; }
+  .st-paused { background: #491a1c; color: #ff7b72; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Local AI Queue &amp; Resource Governor</h1>
+  <div class="btns" id="modeBtns">
+    <button onclick="setMode('auto')" data-mode="auto">Auto</button>
+    <button onclick="setMode('full')" data-mode="full">Force Full (35B GPU)</button>
+    <button onclick="setMode('low')" data-mode="low">Force Low (4B CPU)</button>
+    <button onclick="setMode('paused')" data-mode="paused">Pause &amp; Free VRAM</button>
+  </div>
+  <div class="grid">
+    <div class="card"><div class="label">Effective State</div><div class="val" id="state">-</div><div class="sub" id="reason">-</div></div>
+    <div class="card"><div class="label">Loaded Model</div><div class="val" id="model">-</div><div class="sub" id="idle">-</div></div>
+    <div class="card"><div class="label">RTX 3090 VRAM</div><div class="val" id="vram">-</div><div class="sub" id="gpu">-</div></div>
+    <div class="card"><div class="label">Queue</div><div class="val" id="qstats">-</div><div class="sub" id="endpoint">http://127.0.0.1:8080/v1</div></div>
+  </div>
+  <div class="card">
+    <div class="label" style="margin-bottom:8px;">Recent Jobs</div>
+    <table>
+      <thead><tr><th>ID</th><th>Status</th><th>Model</th><th>Attempts</th><th>Error</th></tr></thead>
+      <tbody id="jobs"></tbody>
+    </table>
+  </div>
+</div>
+<script>
+async function setMode(mode) {
+  await fetch('/control/mode', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({override: mode})});
+  refresh();
+}
+async function refresh() {
+  try {
+    const [sResp, jResp] = await Promise.all([fetch('/control/status'), fetch('/queue/jobs?limit=15')]);
+    const s = await sResp.json();
+    const j = await jResp.json();
+    const stEl = document.getElementById('state');
+    stEl.innerHTML = `<span class="pill st-${s.effective_state}">${s.effective_state.toUpperCase()}</span> <small style="font-size:12px;color:#8b949e">(${s.override})</small>`;
+    document.getElementById('reason').textContent = s.state_reason;
+    document.getElementById('model').textContent = s.loaded_model || 'Unloaded';
+    document.getElementById('idle').textContent = `User idle: ${Math.round(s.metrics.idle_seconds)}s`;
+    document.getElementById('vram').textContent = `${s.metrics.vram_used_mb} / ${s.metrics.vram_total_mb} MB`;
+    document.getElementById('gpu').textContent = `GPU ${s.metrics.gpu_util_percent}% | ${s.metrics.gpu_power_w.toFixed(0)}W | Ext VRAM ${s.metrics.external_vram_mb} MB`;
+    document.getElementById('qstats').textContent = `${s.queue.queued} queued / ${s.queue.running} running`;
+    document.querySelectorAll('#modeBtns button').forEach(b => b.classList.toggle('active', b.dataset.mode === s.override));
+    const tbody = document.getElementById('jobs');
+    tbody.innerHTML = j.jobs.map(x => `<tr><td>${x.id.slice(0,8)}</td><td>${x.status}</td><td>${x.model_requested}</td><td>${x.attempts}</td><td>${x.error || ''}</td></tr>`).join('');
+  } catch (e) {}
+}
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
+"""
+
+
+class LocalAIProxy:
+    """Coordinates HTTP API, SQLite queue workers, and ResourceGovernor."""
+
+    def __init__(self, cfg: dict[str, Any]) -> None:
+        self.cfg = cfg
+        self.db = QueueDB(cfg["server"]["db_path"])
+        self.governor = ResourceGovernor(cfg)
+        self._stop_event = asyncio.Event()
+        self._work_event = asyncio.Event()
+        self._job_waiters: dict[str, asyncio.Event] = {}
+        self._stream_waiters: dict[str, tuple[asyncio.Future[None], web.StreamResponse]] = {}
+        self._current_job_id: str | None = None
+
+    def notify_work(self) -> None:
+        self._work_event.set()
+
+    def build_app(self) -> web.Application:
+        app = web.Application(client_max_size=32 * 1024 * 1024)
+        app.router.add_get("/", self.handle_dashboard)
+        app.router.add_get("/health", self.handle_health)
+        app.router.add_get("/v1/models", self.handle_models)
+        app.router.add_post("/v1/chat/completions", self.handle_chat_completions)
+        app.router.add_post("/queue/submit", self.handle_queue_submit)
+        app.router.add_get("/queue/jobs", self.handle_queue_list)
+        app.router.add_get("/queue/jobs/{job_id}", self.handle_queue_get)
+        app.router.add_delete("/queue/jobs/{job_id}", self.handle_queue_cancel)
+        app.router.add_get("/control/status", self.handle_status)
+        app.router.add_post("/control/mode", self.handle_set_mode)
+        app.on_startup.append(self.on_startup)
+        app.on_cleanup.append(self.on_cleanup)
+        return app
+
+    async def on_startup(self, app: web.Application) -> None:
+        self._governor_task = asyncio.create_task(self.governor_loop(), name="governor_loop")
+        self._worker_task = asyncio.create_task(self.worker_loop(), name="worker_loop")
+
+    async def on_cleanup(self, app: web.Application) -> None:
+        self._stop_event.set()
+        self._work_event.set()
+        for task in (self._governor_task, self._worker_task):
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        self.governor.close()
+        self.db.close()
+
+    async def governor_loop(self) -> None:
+        interval = self.cfg["governor"].get("poll_interval_seconds", 3)
+        while not self._stop_event.is_set():
+            try:
+                stats = self.db.stats()
+                has_work = (stats["queued"] + stats["running"]) > 0 or bool(self._stream_waiters)
+                await self.governor.reconcile(has_work)
+            except Exception as exc:
+                log.exception("Governor loop error: %s", exc)
+            await self.governor.wait_for_state_change(timeout=interval)
+
+    async def worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            stats = self.db.stats()
+            if stats["queued"] == 0:
+                self._work_event.clear()
+                try:
+                    await asyncio.wait_for(self._work_event.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+                continue
+
+            ready = await self.governor.reconcile(queue_has_work=True)
+            if not ready:
+                await self.governor.wait_for_state_change(timeout=2.0)
+                continue
+
+            job = self.db.dequeue_next()
+            if job is None:
+                continue
+
+            self._current_job_id = job.id
+            try:
+                await self._execute_job(job)
+            finally:
+                self._current_job_id = None
+                waiter = self._job_waiters.pop(job.id, None)
+                if waiter is not None:
+                    waiter.set()
+
+    async def _execute_job(self, job: QueueJob) -> None:
+        srv_cfg = self.cfg["server"]
+        url = f"http://{srv_cfg['backend_host']}:{srv_cfg['backend_port']}{job.endpoint}"
+        payload = dict(job.payload)
+        if self.governor.active_alias:
+            payload["model"] = self.governor.active_alias
+
+        stream_entry = self._stream_waiters.get(job.id)
+        if stream_entry is not None:
+            done_future, resp = stream_entry
+            payload["stream"] = True
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.post(
+                        url,
+                        json=payload,
+                        timeout=aiohttp.ClientTimeout(total=600),
+                    ) as backend_resp:
+                        if backend_resp.status != 200:
+                            err_text = await backend_resp.text()
+                            self.db.mark_failed(job.id, f"backend HTTP {backend_resp.status}: {err_text}")
+                            if not done_future.done():
+                                done_future.set_exception(RuntimeError(err_text))
+                            return
+                        async for chunk in backend_resp.content.iter_any():
+                            await resp.write(chunk)
+                        await resp.write_eof()
+                        self.db.mark_completed(job.id, {"streamed": True})
+                        if not done_future.done():
+                            done_future.set_result(None)
+                        return
+            except Exception as exc:
+                if self.governor.effective_state == "paused":
+                    self.db.requeue(job.id, "preempted while streaming")
+                else:
+                    self.db.mark_failed(job.id, str(exc))
+                if not done_future.done():
+                    done_future.set_exception(exc)
+                return
+
+        payload["stream"] = False
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    url,
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=600),
+                ) as backend_resp:
+                    text = await backend_resp.text()
+                    if backend_resp.status == 200:
+                        data = json.loads(text)
+                        self.db.mark_completed(job.id, data)
+                        return
+                    self.db.mark_failed(job.id, f"backend HTTP {backend_resp.status}: {text}")
+        except Exception as exc:
+            # If the governor stopped llama-server mid-job (e.g. game started), requeue cleanly
+            if self.governor.effective_state == "paused":
+                log.info("Job %s preempted by governor; returning to queue.", job.id[:8])
+                self.db.requeue(job.id, "preempted by resource governor")
+            elif job.attempts <= self.cfg["queue"].get("max_retries", 1):
+                log.warning("Job %s transient error (%s); requeuing.", job.id[:8], exc)
+                self.db.requeue(job.id, str(exc))
+            else:
+                self.db.mark_failed(job.id, str(exc))
+
+    async def handle_dashboard(self, request: web.Request) -> web.Response:
+        return web.Response(text=DASHBOARD_HTML, content_type="text/html")
+
+    async def handle_health(self, request: web.Request) -> web.Response:
+        return web.json_response({"status": "ok", "state": self.governor.effective_state})
+
+    async def handle_models(self, request: web.Request) -> web.Response:
+        now = int(time.time())
+        models = [
+            {"id": "auto", "object": "model", "created": now, "owned_by": "local-ai"},
+            {
+                "id": self.cfg["models"]["idle"]["alias"],
+                "object": "model",
+                "created": now,
+                "owned_by": "local-ai",
+            },
+            {
+                "id": self.cfg["models"]["low"]["alias"],
+                "object": "model",
+                "created": now,
+                "owned_by": "local-ai",
+            },
+        ]
+        return web.json_response({"object": "list", "data": models})
+
+    async def handle_chat_completions(self, request: web.Request) -> web.StreamResponse:
+        try:
+            payload = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        model_req = str(payload.get("model") or self.cfg["queue"].get("default_profile", "auto"))
+        priority = int(request.headers.get("X-Queue-Priority", "0"))
+        is_stream = bool(payload.get("stream", False))
+
+        job = self.db.enqueue(
+            endpoint="/v1/chat/completions",
+            payload=payload,
+            model_requested=model_req,
+            priority=priority,
+        )
+
+        if is_stream:
+            resp = web.StreamResponse(
+                status=200,
+                headers={
+                    "Content-Type": "text/event-stream",
+                    "Cache-Control": "no-cache",
+                    "X-Queue-Job-Id": job.id,
+                },
+            )
+            await resp.prepare(request)
+            done_future: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+            self._stream_waiters[job.id] = (done_future, resp)
+            self.notify_work()
+            try:
+                timeout = self.cfg["queue"].get("request_timeout_seconds", 1800)
+                await asyncio.wait_for(done_future, timeout=timeout)
+            except asyncio.TimeoutError:
+                self.db.cancel(job.id)
+                await resp.write(b'data: {"error":"queue timeout"}\n\n')
+                await resp.write_eof()
+            except Exception:
+                pass
+            finally:
+                self._stream_waiters.pop(job.id, None)
+            return resp
+
+        waiter = asyncio.Event()
+        self._job_waiters[job.id] = waiter
+        self.notify_work()
+
+        timeout = self.cfg["queue"].get("request_timeout_seconds", 1800)
+        try:
+            await asyncio.wait_for(waiter.wait(), timeout=timeout)
+        except asyncio.TimeoutError:
+            self._job_waiters.pop(job.id, None)
+            self.db.cancel(job.id)
+            return web.json_response(
+                {"error": {"message": "Timed out waiting in local AI queue", "job_id": job.id}},
+                status=504,
+            )
+
+        done_job = self.db.get_job(job.id)
+        if done_job is None or done_job.status != "completed" or done_job.result is None:
+            err = done_job.error if done_job else "job missing"
+            return web.json_response(
+                {"error": {"message": err or "execution failed", "job_id": job.id}},
+                status=502,
+            )
+        return web.json_response(done_job.result)
+
+    async def handle_queue_submit(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+        except Exception:
+            return web.json_response({"error": "Invalid JSON body"}, status=400)
+
+        payload = body.get("payload") if "payload" in body else body
+        priority = int(body.get("priority", 0))
+        model_req = str(payload.get("model") or "auto")
+        job = self.db.enqueue(
+            endpoint="/v1/chat/completions",
+            payload=payload,
+            model_requested=model_req,
+            priority=priority,
+        )
+        self.notify_work()
+        return web.json_response(
+            {"job_id": job.id, "status": job.status, "queue": self.db.stats()},
+            status=202,
+        )
+
+    async def handle_queue_list(self, request: web.Request) -> web.Response:
+        limit = int(request.query.get("limit", "50"))
+        status = request.query.get("status")
+        return web.json_response({"stats": self.db.stats(), "jobs": self.db.list_jobs(limit=limit, status=status)})
+
+    async def handle_queue_get(self, request: web.Request) -> web.Response:
+        job_id = request.match_info["job_id"]
+        job = self.db.get_job(job_id)
+        if job is None:
+            return web.json_response({"error": "Job not found"}, status=404)
+        return web.json_response(
+            {
+                "id": job.id,
+                "status": job.status,
+                "priority": job.priority,
+                "model_requested": job.model_requested,
+                "attempts": job.attempts,
+                "error": job.error,
+                "result": job.result,
+            }
+        )
+
+    async def handle_queue_cancel(self, request: web.Request) -> web.Response:
+        job_id = request.match_info["job_id"]
+        ok = self.db.cancel(job_id)
+        return web.json_response({"cancelled": ok, "job_id": job_id}, status=200 if ok else 404)
+
+    async def handle_status(self, request: web.Request) -> web.Response:
+        m = self.governor.last_metrics or self.governor.sample_metrics()
+        return web.json_response(
+            {
+                "override": self.governor.override,
+                "effective_state": self.governor.effective_state,
+                "state_reason": self.governor.state_reason,
+                "loaded_model": self.governor.active_alias,
+                "active_profile": self.governor.active_profile,
+                "current_job_id": self._current_job_id,
+                "queue": self.db.stats(),
+                "metrics": {
+                    "idle_seconds": m.idle_seconds,
+                    "gpu_util_percent": m.gpu_util_percent,
+                    "vram_total_mb": m.vram_total_mb,
+                    "vram_used_mb": m.vram_used_mb,
+                    "external_vram_mb": m.external_vram_mb,
+                    "gpu_power_w": m.gpu_power_w,
+                    "blocklist_hits": m.blocklist_hits,
+                },
+            }
+        )
+
+    async def handle_set_mode(self, request: web.Request) -> web.Response:
+        try:
+            body = await request.json()
+            mode = body["override"]
+            self.governor.set_override(mode)
+            self.notify_work()
+            return web.json_response({"override": self.governor.override})
+        except Exception as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+
+
+def start_tray_icon(
+    proxy: LocalAIProxy,
+    loop: asyncio.AbstractEventLoop,
+    dashboard_url: str,
+) -> threading.Thread | None:
+    """Launch a Windows system tray icon to monitor and override governor state."""
+    try:
+        import pystray
+        from PIL import Image, ImageDraw
+    except Exception as exc:
+        log.warning("Tray icon disabled (%s)", exc)
+        return None
+
+    def make_icon(color: str) -> Image.Image:
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(img)
+        draw.ellipse((6, 6, 58, 58), fill=color, outline="#ffffff", width=3)
+        return img
+
+    colors = {
+        "full": "#3fb950",
+        "low": "#d29922",
+        "paused": "#f85149",
+    }
+
+    def set_mode_cb(mode: str):
+        def _inner(icon, item):
+            loop.call_soon_threadsafe(proxy.governor.set_override, mode)
+            loop.call_soon_threadsafe(proxy.notify_work)
+        return _inner
+
+    def quit_cb(icon, item):
+        icon.stop()
+        loop.call_soon_threadsafe(loop.stop)
+
+    menu = pystray.Menu(
+        pystray.MenuItem("Mode: Auto", set_mode_cb("auto"), checked=lambda item: proxy.governor.override == "auto"),
+        pystray.MenuItem("Force Full (35B GPU)", set_mode_cb("full"), checked=lambda item: proxy.governor.override == "full"),
+        pystray.MenuItem("Force Low (4B CPU)", set_mode_cb("low"), checked=lambda item: proxy.governor.override == "low"),
+        pystray.MenuItem("Pause & Free VRAM", set_mode_cb("paused"), checked=lambda item: proxy.governor.override == "paused"),
+        pystray.Menu.SEPARATOR,
+        pystray.MenuItem("Open Dashboard", lambda icon, item: webbrowser.open(dashboard_url)),
+        pystray.MenuItem("Quit", quit_cb),
+    )
+    icon = pystray.Icon("local-ai", make_icon(colors["paused"]), "Local AI Governor", menu)
+
+    def _run() -> None:
+        def _updater() -> None:
+            last_state = None
+            while icon.visible:
+                st = proxy.governor.effective_state
+                q = proxy.db.stats()["queued"]
+                icon.title = f"Local AI: {st.upper()} ({proxy.governor.override}) | Queue: {q}"
+                if st != last_state:
+                    icon.icon = make_icon(colors.get(st, "#8b949e"))
+                    last_state = st
+                time.sleep(2)
+
+        threading.Thread(target=_updater, daemon=True).start()
+        icon.run()
+
+    t = threading.Thread(target=_run, daemon=True)
+    t.start()
+    return t
+
+
+def load_config(path: str) -> dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Local AI Queue & Resource Governor")
+    parser.add_argument("--config", default=r"D:\local-ai\config.yaml")
+    parser.add_argument("--no-tray", action="store_true", help="Disable Windows system tray icon")
+    args = parser.parse_args()
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    cfg = load_config(args.config)
+    proxy = LocalAIProxy(cfg)
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    app = proxy.build_app()
+    runner = web.AppRunner(app)
+
+    host = cfg["server"]["host"]
+    port = int(cfg["server"]["port"])
+    dashboard_url = f"http://{host}:{port}/"
+
+    async def _start() -> None:
+        await runner.setup()
+        site = web.TCPSite(runner, host, port)
+        await site.start()
+        log.info("Local AI proxy listening on http://%s:%d/v1 (dashboard: %s)", host, port, dashboard_url)
+
+    loop.run_until_complete(_start())
+
+    if not args.no_tray:
+        start_tray_icon(proxy, loop, dashboard_url)
+
+    def _handle_sig(*_: Any) -> None:
+        loop.call_soon_threadsafe(loop.stop)
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        try:
+            signal.signal(sig, _handle_sig)
+        except Exception:
+            pass
+
+    try:
+        loop.run_forever()
+    finally:
+        loop.run_until_complete(runner.cleanup())
+        loop.close()
+
+
+if __name__ == "__main__":
+    main()

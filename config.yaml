@@ -1,0 +1,70 @@
+server:
+  host: 127.0.0.1
+  port: 8080
+  backend_host: 127.0.0.1
+  backend_port: 8081
+  llama_server_path: D:\local-ai\bin\llama-server.exe
+  db_path: D:\local-ai\data\queue.db
+  log_dir: D:\local-ai\logs
+  backend_startup_timeout_seconds: 90
+
+models:
+  idle:
+    alias: qwen3.6-35b-a3b
+    path: D:\local-ai\models\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+    ngl: all
+    ctx_size: 32768
+    flash_attn: "on"
+    cache_type_k: q8_0
+    cache_type_v: q8_0
+    load_mode: none
+    jinja: true
+    threads: 8
+    parallel: 1
+    process_priority: normal
+    extra_args:
+      # Set to "auto" or "on" if you want Qwen3 thinking tokens enabled
+      - "--reasoning"
+      - "off"
+
+  low:
+    alias: qwen3-4b
+    path: D:\local-ai\models\Qwen3-4B-UD-Q4_K_XL.gguf
+    ngl: "0"
+    ctx_size: 16384
+    flash_attn: "off"
+    cache_type_k: f16
+    cache_type_v: f16
+    load_mode: none
+    jinja: true
+    threads: 4
+    parallel: 1
+    process_priority: below_normal
+    extra_args:
+      - "--reasoning"
+      - "off"
+
+governor:
+  poll_interval_seconds: 3
+  idle_threshold_seconds: 180
+  idle_enter_hysteresis_seconds: 15
+  queue_empty_unload_grace_seconds: 120
+  # "paused" = pause & queue whenever user is active/browsing (run only when idle)
+  # "low"    = run the lightweight `low` model (CPU-only qwen3-4b) while browsing
+  browsing_behavior: paused
+  heavy_detection:
+    gpu_util_threshold_percent: 25
+    external_vram_threshold_mb: 4500
+    consecutive_checks_to_trigger: 2
+    cooldown_after_heavy_seconds: 20
+    # Add any game or heavy app EXEs you always want to trigger immediate pause:
+    process_blocklist:
+      - blender.exe
+      - obs64.exe
+      - Resolve.exe
+      - Premiere Pro.exe
+
+queue:
+  request_timeout_seconds: 1800
+  max_retries: 1
+  default_profile: auto
