@@ -355,16 +355,42 @@ class LocalAIProxy:
         except Exception:
             return web.json_response({"error": "Invalid JSON body"}, status=400)
 
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Request body must be a JSON object"}, status=400)
+
         payload = body.get("payload") if "payload" in body else body
         if not isinstance(payload, dict):
             return web.json_response({"error": "payload must be a JSON object"}, status=400)
-        priority = int(body.get("priority", 0))
-        model_req = str(payload.get("model") or "auto")
-        client = str(body.get("client") or "legacy")
+
+        raw_priority = body.get("priority", 0)
+        if isinstance(raw_priority, bool):
+            return web.json_response({"error": "priority must be an integer"}, status=400)
+        try:
+            priority = int(raw_priority)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "priority must be an integer"}, status=400)
+
+        raw_client = body.get("client", "legacy")
+        if raw_client is not None and not isinstance(raw_client, str):
+            return web.json_response({"error": "client must be a string"}, status=400)
+        client = raw_client or "legacy"
+
+        for field_name in ("task", "group_id", "idempotency_key"):
+            val = body.get(field_name)
+            if val is not None and not isinstance(val, str):
+                return web.json_response({"error": f"{field_name} must be a string"}, status=400)
+
         task = body.get("task")
         group_id = body.get("group_id")
         idempotency_key = body.get("idempotency_key")
+        if isinstance(idempotency_key, str) and not idempotency_key.strip():
+            return web.json_response({"error": "idempotency_key must not be empty"}, status=400)
+
         model_policy = body.get("model_policy")
+        if model_policy is not None and not isinstance(model_policy, dict):
+            return web.json_response({"error": "model_policy must be a JSON object"}, status=400)
+
+        model_req = str(payload.get("model") or "auto")
         try:
             job, created = self.db.enqueue_with_status(
                 endpoint="/v1/chat/completions",
@@ -418,6 +444,9 @@ class LocalAIProxy:
                 "client": job.client,
                 "task": job.task,
                 "group_id": job.group_id,
+                "idempotency_key": job.idempotency_key,
+                "created_at": job.created_at,
+                "updated_at": job.updated_at,
                 "model_requested": job.model_requested,
                 "model_policy": job.model_policy,
                 "resolved_model": job.resolved_model,
@@ -426,6 +455,7 @@ class LocalAIProxy:
                 "started_at": job.started_at,
                 "finished_at": job.finished_at,
                 "attempts": job.attempts,
+                "attempt_history": self.db.get_attempts(job.id),
                 "error": job.error,
                 "error_code": job.error_code,
                 "error_retryable": job.error_retryable,

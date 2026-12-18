@@ -119,6 +119,7 @@ class QueueDB:
     def _init_schema(self) -> None:
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL;")
+            self._conn.execute("PRAGMA foreign_keys=ON;")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS jobs (

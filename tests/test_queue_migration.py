@@ -171,6 +171,60 @@ class QueueMigrationAndIdempotencyTests(unittest.IsolatedAsyncioTestCase):
                     d3 = await r3.json()
                     self.assertEqual(d3["error"]["code"], "idempotency_conflict")
                     self.assertEqual(d3["error"]["job_id"], j1)
+                # Invalid request shapes return 400 rather than 500
+                for bad in (
+                    [],
+                    {"priority": "high", "payload": {"messages": []}},
+                    {"idempotency_key": "   ", "payload": {"messages": []}},
+                    {"idempotency_key": 123, "payload": {"messages": []}},
+                    {"model_policy": "bad", "payload": {"messages": []}},
+                ):
+                    async with session.post(f"{base_url}/queue/submit", json=bad) as rb:
+                        self.assertEqual(rb.status, 400)
+
+    def test_synthetic_legacy_migration_and_canonical_hash(self) -> None:
+        legacy_path = os.path.join(self.tmp.name, "legacy.db")
+        conn = sqlite3.connect(legacy_path)
+        conn.execute(
+            """
+            CREATE TABLE jobs (
+                id TEXT PRIMARY KEY,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                status TEXT NOT NULL,
+                priority INTEGER NOT NULL DEFAULT 0,
+                model_requested TEXT NOT NULL,
+                endpoint TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                result_json TEXT,
+                error TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO jobs VALUES ('old-1', 1.0, 2.0, 'completed', 0, 'auto', '/v1/chat/completions', '{}', '{}', NULL, 1)"
+        )
+        conn.commit()
+        conn.close()
+
+        db = QueueDB(legacy_path)
+        try:
+            old = db.get_job("old-1")
+            self.assertIsNotNone(old)
+            self.assertEqual(old.client, "legacy")  # type: ignore[union-attr]
+            # Key order invariance in canonical hash
+            j1, c1 = db.enqueue_with_status(
+                "/v1/chat/completions", {"a": 1, "b": 2}, client="c", idempotency_key="k"
+            )
+            j2, c2 = db.enqueue_with_status(
+                "/v1/chat/completions", {"b": 2, "a": 1}, client="c", idempotency_key="k"
+            )
+            self.assertTrue(c1)
+            self.assertFalse(c2)
+            self.assertEqual(j1.id, j2.id)
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":
