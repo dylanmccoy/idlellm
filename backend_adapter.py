@@ -154,17 +154,22 @@ class DirectBackendAdapter(BackendAdapter):
 
             os.makedirs(srv_cfg["log_dir"], exist_ok=True)
             log_path = os.path.join(srv_cfg["log_dir"], f"llama-server-{profile}.log")
-            self._log_file = open(log_path, "ab")
             creationflags = PRIORITY_MAP.get(m_cfg.get("process_priority", "normal"), PRIORITY_MAP["normal"])
             creationflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
             log.info("Starting llama-server (%s -> %s)...", profile, m_cfg["alias"])
-            self.proc = subprocess.Popen(
-                cmd,
-                stdout=self._log_file,
-                stderr=subprocess.STDOUT,
-                creationflags=creationflags,
-            )
+            try:
+                self._log_file = open(log_path, "ab")
+                self.proc = subprocess.Popen(
+                    cmd,
+                    stdout=self._log_file,
+                    stderr=subprocess.STDOUT,
+                    creationflags=creationflags,
+                )
+            except Exception as exc:
+                log.error("Failed to spawn llama-server (%s): %s", profile, exc)
+                self.unload_sync()
+                return False
 
             health_url = f"http://{srv_cfg['backend_host']}:{srv_cfg['backend_port']}/health"
             deadline = time.monotonic() + srv_cfg.get("backend_startup_timeout_seconds", 90)
@@ -181,8 +186,8 @@ class DirectBackendAdapter(BackendAdapter):
                                 self.active_profile = profile
                                 self.active_alias = m_cfg["alias"]
                                 return True
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        log.debug("Health check for %s not ready yet: %s", profile, exc)
                     await asyncio.sleep(0.5)
 
             log.error("Timed out waiting for llama-server (%s) health check.", profile)

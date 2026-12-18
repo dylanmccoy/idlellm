@@ -166,21 +166,23 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bug2_shutdown_starts_before_paused_state_published(self) -> None:
         """FIXED in T2: governor.reconcile() publishes effective_state = 'paused' BEFORE stopping backend."""
+        from tests.test_backend_adapter import FakeAdapter
+
         proxy = LocalAIProxy(self.cfg)
         try:
+            adapter = FakeAdapter(self.cfg)
+            proxy.governor.backend = adapter
+            adapter.loaded = True
+            adapter.profile = "idle"
+            adapter.alias = "qwen3.6-35b-a3b"
             proxy.governor.effective_state = "full"
             proxy.governor.active_profile = "idle"
             proxy.governor.active_alias = "qwen3.6-35b-a3b"
-            proxy.governor.proc = FakeProc(pid=12345)  # type: ignore[assignment]
             proxy.governor.sample_metrics = lambda: make_metrics(idle_seconds=0.0)  # type: ignore[method-assign]
 
             observed_states: list[str] = []
+            adapter.on_unload = lambda: observed_states.append(proxy.governor.effective_state)
 
-            async def spy_stop() -> None:
-                observed_states.append(proxy.governor.effective_state)
-                proxy.governor.proc = None
-
-            proxy.governor.stop_backend = spy_stop  # type: ignore[method-assign]
             await proxy.governor.reconcile(queue_has_work=True)
 
             self.assertEqual(observed_states, ["paused"], "T2 FIX: paused state must be published before stop")

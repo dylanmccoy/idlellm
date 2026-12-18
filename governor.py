@@ -13,7 +13,7 @@ from typing import Any
 import psutil
 import pynvml
 
-from backend_adapter import BackendAdapter, DirectBackendAdapter, PRIORITY_MAP, create_backend_adapter
+from backend_adapter import BackendAdapter, create_backend_adapter
 
 log = logging.getLogger("idlellm.governor")
 
@@ -66,18 +66,6 @@ class ResourceGovernor:
         self._idle_ready_since: float | None = None
         self._queue_empty_since: float | None = None
         self._state_event = asyncio.Event()
-
-    @property
-    def proc(self) -> Any:
-        """Backward-compatible accessor for the direct backend subprocess."""
-        if isinstance(self.backend, DirectBackendAdapter):
-            return self.backend.proc
-        return None
-
-    @proc.setter
-    def proc(self, value: Any) -> None:
-        if isinstance(self.backend, DirectBackendAdapter):
-            self.backend.proc = value
 
     def _init_nvml(self) -> None:
         try:

@@ -123,6 +123,44 @@ class BackendAdapterTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(fake_proc.terminated)
             self.assertIsNone(adapter.active_info().pid)
 
+    async def test_direct_adapter_missing_model_early_exit_and_switch(self) -> None:
+        adapter = DirectBackendAdapter(self.cfg)
+        self.assertIsNone(adapter.abort_hint())
+
+        # Missing model returns False without spawning
+        bad_cfg = dict(self.cfg)
+        bad_cfg["models"] = {
+            "idle": dict(self.cfg["models"]["idle"], path=self.tmp.name + "/missing.gguf"),
+            "low": dict(self.cfg["models"]["low"]),
+        }
+        bad_adapter = DirectBackendAdapter(bad_cfg)
+        self.assertFalse(await bad_adapter.ensure_loaded("idle"))
+        self.assertFalse(bad_adapter.is_loaded())
+
+        # Early process exit cleans up handle and returns False
+        exited_proc = FakeProc(pid=11111, returncode=1)
+        with patch("backend_adapter.subprocess.Popen", return_value=exited_proc):
+            self.assertFalse(await adapter.ensure_loaded("idle"))
+            self.assertFalse(adapter.is_loaded())
+            self.assertIsNone(adapter._log_file)
+
+        # Spawn exception closes log file cleanly
+        with patch("backend_adapter.subprocess.Popen", side_effect=OSError("missing binary")):
+            self.assertFalse(await adapter.ensure_loaded("idle"))
+            self.assertIsNone(adapter._log_file)
+
+        # Switching profile unloads previous process before spawning new one
+        p1 = FakeProc(pid=22222)
+        p2 = FakeProc(pid=33333)
+        with patch("backend_adapter.subprocess.Popen", side_effect=[p1, p2]):
+            self.assertTrue(await adapter.ensure_loaded("idle"))
+            self.assertTrue(await adapter.ensure_loaded("low"))
+            self.assertTrue(p1.terminated)
+            self.assertEqual(adapter.active_info().profile, "low")
+            self.assertEqual(adapter.active_info().pid, 33333)
+            await adapter.unload()
+            self.assertTrue(p2.terminated)
+
 
 if __name__ == "__main__":
     unittest.main()
