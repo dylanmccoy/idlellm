@@ -3,15 +3,15 @@ server:
   port: 8080
   backend_host: 127.0.0.1
   backend_port: 8081
-  llama_server_path: D:\local-ai\bin\llama-server.exe
-  db_path: D:\local-ai\data\queue.db
-  log_dir: D:\local-ai\logs
+  llama_server_path: D:\idlellm\bin\llama-server.exe
+  db_path: D:\idlellm\data\queue.db
+  log_dir: D:\idlellm\logs
   backend_startup_timeout_seconds: 90
 
 models:
   idle:
     alias: qwen3.6-35b-a3b
-    path: D:\local-ai\models\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
+    path: D:\idlellm\models\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf
     ngl: all
     ctx_size: 32768
     flash_attn: "on"
@@ -29,7 +29,7 @@ models:
 
   low:
     alias: qwen3-4b
-    path: D:\local-ai\models\Qwen3-4B-UD-Q4_K_XL.gguf
+    path: D:\idlellm\models\Qwen3-4B-UD-Q4_K_XL.gguf
     ngl: "0"
     ctx_size: 16384
     flash_attn: "off"

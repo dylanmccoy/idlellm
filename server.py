@@ -504,7 +504,7 @@ def load_config(path: str) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="idlellm — Resource-aware local LLM queue & proxy")
-    parser.add_argument("--config", default=r"D:\local-ai\config.yaml")
+    parser.add_argument("--config", default=r"D:\idlellm\config.yaml")
     parser.add_argument("--no-tray", action="store_true", help="Disable Windows system tray icon")
     args = parser.parse_args()
 
