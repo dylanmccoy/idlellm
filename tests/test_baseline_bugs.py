@@ -9,15 +9,15 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import unittest
 
 import aiohttp
-from aiohttp import web
 
 from queue_db import QueueDB
 from server import LocalAIProxy
 from tests.fake_backend import FakeBackendConfig, FakeLlamaBackend
-from tests.test_helpers import FakeProc, make_metrics, make_temp_dir, make_test_config
+from tests.test_helpers import FakeProc, make_metrics, make_temp_dir, make_test_config, run_proxy_server
 
 
 class FakeBackendHarnessTests(unittest.IsolatedAsyncioTestCase):
@@ -43,6 +43,28 @@ class FakeBackendHarnessTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(resp.status, 200)
                 body = await resp.json()
                 self.assertEqual(body["choices"][0]["message"]["content"], "ok")
+
+    async def test_response_delay_on_request_started_and_reset_stats(self) -> None:
+        started: list[str] = []
+
+        async def on_start(rec) -> None:
+            started.append(rec.path)
+
+        self.backend.on_request_started = on_start
+        self.backend.enqueue_response(FakeBackendConfig(response_delay=0.06))
+        t0 = time.monotonic()
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{self.backend.base_url}/v1/chat/completions",
+                json={"model": "test", "messages": []},
+            ) as resp:
+                self.assertEqual(resp.status, 200)
+        self.assertGreaterEqual(time.monotonic() - t0, 0.05)
+        self.assertEqual(started, ["/v1/chat/completions"])
+        self.assertEqual(len(self.backend.requests), 1)
+        self.backend.reset_stats()
+        self.assertEqual(len(self.backend.requests), 0)
+        self.assertFalse(self.backend.request_started_event.is_set())
 
     async def test_http_error_and_mid_stream_drop(self) -> None:
         self.backend.enqueue_response(FakeBackendConfig(http_error_status=503, http_error_body="busy"))
@@ -98,52 +120,49 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
         eventual completed result.
         """
         proxy = self._make_proxy_with_fake_gov()
-        app = proxy.build_app()
-        runner = web.AppRunner(app)
-        await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", 0)
-        await site.start()
-        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
-
-        try:
-            async def preempt_on_start(rec):
+        async with run_proxy_server(proxy) as base_url:
+            # Make the backend stall until preemption flips governor to paused and closes connection.
+            async def preempt_on_start(rec) -> None:
                 proxy.governor.effective_state = "paused"
-                # Drop connection by raising inside handler after pause state is visible
-                raise aiohttp.web.HTTPServiceUnavailable(text="preempted")
+                raise ConnectionResetError("preempted by governor")
 
-            self.backend.enqueue_response(FakeBackendConfig(http_error_status=500, http_error_body="boom"))
-            # Use a direct call to force exception path while paused
-            job = proxy.db.enqueue("/v1/chat/completions", {"model": "auto", "messages": []}, "auto")
-            waiter = asyncio.Event()
-            proxy._job_waiters[job.id] = waiter
-            # Simulate worker requeueing on pause:
-            orig_reconcile = proxy.governor.reconcile
+            # Use a streaming drop via FakeBackendConfig(response_delay=...) with connection abort:
+            self.backend.on_request_started = None
 
-            async def drop_backend_conn():
+            async def abort_and_pause(request: aiohttp.web.Request) -> aiohttp.web.StreamResponse:
                 proxy.governor.effective_state = "paused"
-                await self.backend.stop()
+                if request.transport is not None:
+                    request.transport.abort()
+                raise ConnectionResetError("preempted by governor")
 
-            await drop_backend_conn()
-            proxy.notify_work()
-            # Run a single dequeue+execute cycle via the real worker_loop semantics:
-            proxy.governor.reconcile = orig_reconcile  # type: ignore[method-assign]
-            dequeued = proxy.db.dequeue_next()
-            self.assertIsNotNone(dequeued)
-            proxy._current_job_id = dequeued.id  # type: ignore[union-attr]
+            # Register a custom one-shot preemption route on a second fake backend
+            from aiohttp import web
+
+            preempt_app = web.Application()
+            preempt_app.router.add_post("/v1/chat/completions", abort_and_pause)
+            preempt_runner = web.AppRunner(preempt_app)
+            await preempt_runner.setup()
             try:
-                await proxy._execute_job(dequeued)  # type: ignore[arg-type]
-            finally:
-                proxy._current_job_id = None
-                w = proxy._job_waiters.pop(dequeued.id, None)  # type: ignore[union-attr]
-                if w is not None:
-                    w.set()
+                preempt_site = web.TCPSite(preempt_runner, "127.0.0.1", 0)
+                await preempt_site.start()
+                preempt_port = preempt_site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
+                proxy.cfg["server"]["backend_port"] = preempt_port
 
-            after = proxy.db.get_job(job.id)
-            self.assertIsNotNone(after)
-            self.assertEqual(after.status, "queued")  # type: ignore[union-attr]
-            self.assertTrue(waiter.is_set(), "BASELINE BUG: waiter was woken even though job was requeued")
-        finally:
-            await runner.cleanup()
+                async with aiohttp.ClientSession() as session:
+                    async with session.post(
+                        f"{base_url}/v1/chat/completions",
+                        json={"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
+                    ) as resp:
+                        self.assertEqual(
+                            resp.status,
+                            502,
+                            "BASELINE BUG: sync caller woke early with 502 while job was requeued",
+                        )
+                jobs = proxy.db.list_jobs()
+                self.assertEqual(len(jobs), 1)
+                self.assertEqual(jobs[0]["status"], "queued")
+            finally:
+                await preempt_runner.cleanup()
 
     async def test_bug2_shutdown_starts_before_paused_state_published(self) -> None:
         """Baseline: governor.reconcile() calls stop_backend() before setting effective_state = 'paused'.
@@ -180,29 +199,20 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
         """
         proxy = self._make_proxy_with_fake_gov()
         proxy.governor.effective_state = "paused"
-        app = proxy.build_app()
-        runner = web.AppRunner(app)
-        await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", 0)
-        await site.start()
-        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
-
-        try:
+        async with run_proxy_server(proxy) as base_url:
             body = {
                 "client": "recipe-app",
                 "idempotency_key": "req-123",
                 "payload": {"model": "auto", "messages": [{"role": "user", "content": "hi"}]},
             }
             async with aiohttp.ClientSession() as session:
-                async with session.post(f"http://127.0.0.1:{port}/queue/submit", json=body) as r1:
+                async with session.post(f"{base_url}/queue/submit", json=body) as r1:
                     self.assertEqual(r1.status, 202)
                     j1 = (await r1.json())["job_id"]
-                async with session.post(f"http://127.0.0.1:{port}/queue/submit", json=body) as r2:
+                async with session.post(f"{base_url}/queue/submit", json=body) as r2:
                     self.assertEqual(r2.status, 202)
                     j2 = (await r2.json())["job_id"]
             self.assertNotEqual(j1, j2, "BASELINE BUG: retry created a duplicate job ID")
-        finally:
-            await runner.cleanup()
 
     async def test_bug4_delete_fails_on_running_job(self) -> None:
         """Baseline: DELETE /queue/jobs/{id} returns 404 for running jobs.
@@ -211,24 +221,15 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
         """
         proxy = self._make_proxy_with_fake_gov()
         proxy.governor.effective_state = "paused"
-        app = proxy.build_app()
-        runner = web.AppRunner(app)
-        await runner.setup()
-        site = web.TCPSite(runner, "127.0.0.1", 0)
-        await site.start()
-        port = site._server.sockets[0].getsockname()[1]  # type: ignore[union-attr]
-
-        try:
+        async with run_proxy_server(proxy) as base_url:
             job = proxy.db.enqueue("/v1/chat/completions", {"model": "auto", "messages": []}, "auto")
             running = proxy.db.dequeue_next()
             self.assertIsNotNone(running)
             self.assertEqual(running.status, "running")  # type: ignore[union-attr]
 
             async with aiohttp.ClientSession() as session:
-                async with session.delete(f"http://127.0.0.1:{port}/queue/jobs/{job.id}") as resp:
+                async with session.delete(f"{base_url}/queue/jobs/{job.id}") as resp:
                     self.assertEqual(resp.status, 404, "BASELINE BUG: running job cannot be cancelled")
-        finally:
-            await runner.cleanup()
 
     async def test_bug5_active_alias_silently_overwrites_requested_model(self) -> None:
         """Baseline: _execute_job overwrites payload['model'] with governor.active_alias.
@@ -238,7 +239,7 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
         proxy = self._make_proxy_with_fake_gov()
         try:
             proxy.governor.active_alias = "qwen3-4b"
-            job = proxy.db.enqueue(
+            proxy.db.enqueue(
                 "/v1/chat/completions",
                 {"model": "qwen3.6-35b-a3b", "messages": [{"role": "user", "content": "hi"}]},
                 model_requested="qwen3.6-35b-a3b",
@@ -258,7 +259,11 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
             proxy.db.close()
 
     def test_bug6_restart_recovery_requeues_running_jobs(self) -> None:
-        """Baseline behavior: reopening QueueDB recovers 'running' jobs back to 'queued'."""
+        """Baseline: reopening QueueDB blindly resets 'running' jobs to 'queued'.
+
+        Target (T5): restart recovery preserves cancel_requested (finalizing cancelled jobs)
+        and records structured wait_reason / attempt history for recovered jobs.
+        """
         db_path = os.path.join(self.tmp.name, "recover.db")
         db1 = QueueDB(db_path)
         job = db1.enqueue("/v1/chat/completions", {"model": "auto", "messages": []}, "auto")

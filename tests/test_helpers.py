@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import os
 import tempfile
-from typing import Any
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator
+
+from aiohttp import web
 
 from governor import SystemMetrics
 
@@ -145,3 +148,19 @@ def make_test_config(
 
 def make_temp_dir(prefix: str = "idlellm-test-") -> tempfile.TemporaryDirectory[str]:
     return tempfile.TemporaryDirectory(prefix=prefix)
+
+
+@asynccontextmanager
+async def run_proxy_server(proxy: Any) -> AsyncIterator[str]:
+    """Start a LocalAIProxy aiohttp app on an ephemeral 127.0.0.1 port with guaranteed cleanup."""
+    app = proxy.build_app()
+    runner = web.AppRunner(app)
+    await runner.setup()
+    try:
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        sockets = site._server.sockets  # type: ignore[union-attr]
+        port = sockets[0].getsockname()[1]
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        await runner.cleanup()

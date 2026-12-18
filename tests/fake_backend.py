@@ -8,7 +8,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
-from aiohttp import web
+from aiohttp import ContentTypeError, web
 
 
 @dataclass
@@ -119,7 +119,7 @@ class FakeLlamaBackend:
         cfg = self._next_config()
         try:
             payload = await request.json()
-        except Exception:
+        except (json.JSONDecodeError, ContentTypeError, UnicodeDecodeError):
             payload = None
 
         rec = RecordedRequest(
