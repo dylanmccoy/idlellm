@@ -87,6 +87,11 @@ async function setMode(mode) {
 async function refresh() {
   try {
     const [sResp, jResp] = await Promise.all([fetch('/control/status', {headers: adminHeaders()}), fetch('/queue/jobs?limit=15')]);
+    if (sResp.status === 401) {
+      document.getElementById('state').textContent = 'Auth required';
+      document.getElementById('reason').textContent = 'Set admin token in localStorage.idlellm_admin_token';
+      return;
+    }
     const s = await sResp.json();
     const j = await jResp.json();
     const stEl = document.getElementById('state');
@@ -792,8 +797,7 @@ class LocalAIProxy:
             return None
         try:
             with open(token_file, "r", encoding="utf-8") as f:
-                token = f.read().strip()
-            return token or None
+                return f.read().strip()
         except OSError:
             return ""
 
@@ -809,7 +813,7 @@ class LocalAIProxy:
             auth = request.headers.get("Authorization", "").strip()
             if auth.lower().startswith("bearer "):
                 provided = auth[7:].strip()
-        return bool(provided) and hmac.compare_digest(provided, expected)
+        return bool(provided) and hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
 
     async def handle_capabilities(self, request: web.Request) -> web.Response:
         return web.json_response(

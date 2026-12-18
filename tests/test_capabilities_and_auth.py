@@ -94,6 +94,19 @@ class CapabilitiesAndAdminAuthTests(unittest.IsolatedAsyncioTestCase):
                 async with session.get(f"{base_url}/capabilities") as r6:
                     self.assertEqual(r6.status, 200)
 
+    async def test_control_fails_closed_on_empty_or_missing_token_file(self) -> None:
+        empty_path = os.path.join(self.tmp.name, "empty.token")
+        with open(empty_path, "w", encoding="utf-8") as f:
+            f.write("   \n")
+        for path in (empty_path, os.path.join(self.tmp.name, "missing.token")):
+            proxy = self._make_proxy(admin_token_file=path)
+            async with run_proxy_server(proxy) as base_url:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(f"{base_url}/control/status") as r1:
+                        self.assertEqual(r1.status, 401)
+                    async with session.post(f"{base_url}/control/mode", json={"override": "paused"}) as r2:
+                        self.assertEqual(r2.status, 401)
+
 
 if __name__ == "__main__":
     unittest.main()
