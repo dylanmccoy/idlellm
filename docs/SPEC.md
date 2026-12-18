@@ -1,0 +1,161 @@
+# Local AI Service Spec (`D:\local-ai`)
+
+Status: **Planning** (no implementation started)  
+Date: 18 December 2026  
+Scope: Shared Windows desktop inference service (`D:\local-ai`). Recipe-app responsibilities are separated at the end.
+
+## 1. Goals & Non-Goals
+
+- **Goals**
+  - Preserve existing public endpoints (`/health`, `/v1/models`, `/v1/chat/completions`, `/queue/*`, `/control/*`), dashboard (`/`), tray controls, manual overrides, and existing rows in `data/queue.db`.
+  - Keep desktop responsiveness and gaming as the top priority: one resident model by default, pause can interrupt both cold start and generation.
+  - Make background jobs durable across hours of pause, client disconnects, lost acknowledgements, and service restarts.
+  - Separate public API, durable job store, and Windows resource policy from backend process management (`direct` vs. `llama.cpp` router).
+  - Keep all inference local (no metered or automatic hosted fallback).
+- **Non-Goals (for this phase)**
+  - Multi-model concurrent residency (`--models-max > 1`).
+  - Dedicated `/v1/classify` endpoint (use constrained generation over existing endpoints).
+  - Multi-user authentication/RBAC (client labels are metadata, not auth).
+  - Recipe-specific logic or dependencies inside `D:\local-ai`.
+  - Evaluating `llama-swap`, `Ollama`, `LocalAI`, or `LiteLLM` unless the `direct` vs. `router` trial exposes a concrete gap.
+
+## 2. Current Baseline (Verified in Repo)
+
+| Component | Current file | Verified behavior / gap |
+| --- | --- | --- |
+| HTTP proxy & worker | `server.py` | Binds `127.0.0.1:8080`. `POST /queue/submit` returns `202` with fresh UUID every call. `DELETE /queue/jobs/{id}` only cancels `queued` jobs (`404` otherwise). Synchronous waiters (`_job_waiters`) wake in `finally:` even after requeue on preemption (`server.py:189-193`). Active alias overwrites `payload["model"]` (`server.py:199-200`). |
+| Persistent queue | `queue_db.py` | SQLite WAL (`data/queue.db`). Restores `running -> queued` on startup. Priority DESC, `created_at` ASC. No idempotency key, client/task/group metadata, attempt history table, or terminal-state write guard in `mark_completed`/`mark_failed`. |
+| Resource governor | `governor.py` | Windows `GetLastInputInfo` + NVML + process blocklist. Active desktop pauses (`browsing_behavior: paused`). Idle threshold `180s`, hysteresis `15s`, empty-queue grace `120s`. Stops `llama-server.exe` *before* setting `effective_state = "paused"` (`governor.py:230-239`). Falls back between `idle` and `low` profiles if a file is missing (`governor.py:243-247`). |
+| Config & models | `config.yaml`, `models/` | `idle`: `qwen3.6-35b-a3b` (`Qwen3.6-35B-A3B-UD-IQ4_XS.gguf`, 17.7 GB, GPU `ngl: all`, ctx `32768`, priority `normal`). `low`: `qwen3-4b` (`Qwen3-4B-UD-Q4_K_XL.gguf`, 2.5 GB, CPU `ngl: 0`, ctx `16384`, priority `below_normal`). Backend port `8081`. |
+| Git & binary | repo root | Single initial commit (`5907fe6`). `bin\llama-server.exe` present (reported `1.2.0-dev`, build 13435, commit `0c93da0d7`). `data/queue.db` exists. |
+
+## 3. Architecture & Agreed Decisions
+
+### 3.1 Single Authority & Backend Adapter Seam
+- One public API, one SQLite job store, and one `ResourceGovernor` own scheduling and desktop policy.
+- Introduce a thin `BackendAdapter` interface with two implementations behind a config switch (`server.backend_mode: direct | router`):
+  - **`direct`**: current Python subprocess launcher (baseline).
+  - **`router`**: installed `llama-server.exe` in router mode with local presets, `--models-max 1`, `--no-models-autoload`, private loopback port (`8081`).
+- Keep `direct` as the default rollback switch until the comparison experiment (Section 6) completes and verifies router behavior on this Windows build.
+
+### 3.2 Durable Job Identity & State Machine
+- **Idempotency**: Optional `idempotency_key`, scoped to `(client, idempotency_key)` with a transactional uniqueness constraint.
+  - Matching retry (same canonical input hash) returns the original job ID and current status.
+  - Conflicting retry (different input under same key) returns `409 Conflict`.
+  - Deduplication records are retained at least as long as their jobs.
+  - Callers omitting `idempotency_key` continue to create a fresh job (backward compatible).
+- **Logical Job ID & Attempts**: One job ID spans all attempts. Record per-attempt history (`attempt_number`, `started_at`, `ended_at`, `outcome`, `error_code`, `error_message`, `model_revision`, `artifact_fingerprint`, `runtime_build`, `timings`, `token_counts`).
+- **Preemption vs. Failure**: Preemption (gaming, active desktop, manual pause, shutdown) consumes **zero** failure retry budget and transitions `running -> queued` with a structured `wait_reason` (e.g., `preempted_heavy_gpu`, `active_desktop`, `manual_pause`).
+- **Terminal-State Protection**: `mark_completed`, `mark_failed`, and `mark_cancelled` must include `WHERE status IN ('queued', 'running', 'cancel_requested')` (never overwrite an already-terminal state).
+- **Crash Recovery**: On startup, any `running` job returns to `queued` (or `cancelled` if `cancel_requested`).
+
+### 3.3 Cancellation Semantics (Agreed: Best-Effort Immediate)
+- `DELETE /queue/jobs/{job_id}`:
+  - `queued` → immediately transitions to `cancelled`.
+  - `running` → marks `cancel_requested`, aborts the active backend HTTP request to free the slot promptly, and transitions to `cancelled` (late backend writes are dropped by the terminal-state guard).
+  - Already terminal (`completed`, `failed`, `cancelled`) → idempotent response indicating terminal state (`409` or `200` with `cancelled: false` and current `status`; document cleanly).
+  - Unknown ID → `404`.
+- **Group cancellation**: `DELETE /queue/groups/{group_id}` (or query/body filter) cancels all `queued` and `running` jobs in `(client, group_id)` using the same rules.
+- **Cancel during preemption**: If a job is marked `cancel_requested` while winding down or requeueing, it transitions to `cancelled` and is never dispatched again.
+- **Completion race**: First terminal write committed to SQLite wins.
+
+### 3.4 Synchronous & Streaming Compatibility
+- **Queue wait vs. execution timeout**: Separate `queue_wait_timeout_seconds` (hours allowed for async jobs) from `execution_timeout_seconds`.
+- **Sync waiters (`/v1/chat/completions`, `stream: false`)**: Wake **only** on a terminal state (`completed`, `failed`, `cancelled`) or the caller's own timeout — never on intermediate requeue after preemption.
+- **Streaming (`/v1/chat/completions`, `stream: true`)**: If interrupted after chunks have been emitted, send a clear terminal SSE error event (`error.code = "stream_interrupted_preempted"`) and do **not** silently retry in a way that duplicates emitted text.
+
+### 3.5 Model Selection, Pinning & Monthly Swaps
+- Three `model_policy.mode` values:
+  - `auto`: any permitted profile (preserves legacy behavior).
+  - `default`: configured primary model (`idle` profile).
+  - `exact`: caller-pinned model alias/revision.
+- **Agreed pinning rule**: For `default` jobs, resolve and pin the primary model revision at submission time. If that model file disappears after a monthly swap, fail the job explicitly with an actionable error (`model_revision_missing`) requiring explicit resubmission — **never** silently fall back to another model.
+- `exact` requests never fall back to another model and return an actionable error for unknown/removed models.
+- Jobs waiting on a temporarily unavailable profile stay queued while other eligible jobs can proceed (recheck eligibility before every dispatch).
+- Client requests never override gaming, desktop pause, manual pause, or resource limits.
+- **Provenance**: Record resolved model alias/revision, artifact fingerprint (cached outside the request path, e.g., size + mtime + SHA-256 cached in DB/manifest), runtime build string, relevant sampling/execution settings, timings, and token counts when available.
+
+### 3.6 Capabilities & Classification
+- Add `GET /capabilities` reporting configured models/profiles even while unloaded: alias, revision, artifact fingerprint (if cached), `ctx_size`, supported operations (`structured_generation`, `classification_via_constrained_generation`), native decision inference availability (`false` unless configured), and current `backend_mode`.
+- Keep classification implemented via constrained generation (JSON schema / grammar) on existing `/queue/submit` and `/v1/chat/completions` endpoints.
+
+### 3.7 Connectivity & Admin Isolation (Agreed: Single Port + Optional Token)
+- Keep binding to `127.0.0.1:8080` for backward compatibility.
+- Verify WSL access (mirrored localhost networking vs. host IP).
+- Gate administrative endpoints (`/control/*`) behind an optional local admin token (file path in `config.yaml`, sent via header `X-Admin-Token` or `Authorization: Bearer ...`). When unset, preserve existing local desktop behavior; when set, `/control/*` rejects unauthorized callers with `401`.
+- Keep `llama-server` backend (`8081`) bound strictly to `127.0.0.1` and never exposed to WSL/LAN.
+
+## 4. Client Contract
+
+### 4.1 Extended `POST /queue/submit`
+Backward-compatible with existing `{ "payload": ..., "priority": 0 }` and raw body forms.
+
+```json
+{
+  "client": "recipe",
+  "task": "verify_ingredients",
+  "group_id": "import-42",
+  "idempotency_key": "import-42:revision-3:verify:v1",
+  "priority": 0,
+  "model_policy": { "mode": "default" },
+  "payload": {
+    "stream": false,
+    "messages": [{ "role": "user", "content": "Example bounded classification task" }]
+  }
+}
+```
+
+### 4.2 Job Representation (`GET /queue/jobs/{job_id}`)
+Includes: `id`, `client`, `task`, `group_id`, `idempotency_key`, `priority`, `status`, `wait_reason`, `model_policy`, `resolved_model`, `model_revision`, `attempts` (count), `attempt_history`, `created_at`, `updated_at`, `started_at`, `finished_at`, `error` (`code`, `message`, `retryable`), `result`, `provenance`.
+
+### 4.3 Minimal Python Client (`clients/python/`)
+- Zero external runtime dependencies (Python stdlib `urllib`/`json`/`time` only).
+- `pyproject.toml` installable via `pip install -e D:\local-ai\clients\python`.
+- No recipe-specific dependencies.
+- Methods: `submit()`, `get_job()`, `cancel_job()`, `cancel_group()`, `capabilities()`, `wait_for_job()` (polling with backoff, transient poll failures never resubmit).
+- Returns/exposes `job_id` immediately on submit.
+
+## 5. Direct vs. Router: Expected Code Impact
+
+| Area | `direct` (baseline) | `router` (`llama.cpp`) |
+| --- | --- | --- |
+| Process spawn / args / health loop | Kept in Python (`governor.py`) | Largely delegated to `llama-server --models-preset` with `--models-max 1 --no-models-autoload` |
+| VRAM release on game start | `terminate()` / `kill()` directly on model PID | Explicit unload API + process exit/wait verification (must test on build 13435) |
+| Windows process priority (`below_normal` for CPU `low`) | Set via `creationflags` on spawn | Must verify whether router applies per-preset priority or requires governor adjustment via `psutil` |
+| Custom code removed | None | Subprocess arg builder, health polling loop, manual restart logic for model switches |
+| Custom code kept | Desktop policy, SQLite queue, idempotency, provenance, API, dashboard, tray | Same — only `BackendAdapter` changes |
+
+## 6. Comparison Experiment Plan
+
+Run using a **separate test DB, test ports, and fake backend first**; leave production `data/queue.db` and overrides untouched. Real runs use identical GGUF files, prompts, context, GPU layers, KV cache, and thread counts.
+
+1. **Fake backend harness**: Reproduce (a) sync waiter waking on requeue, (b) pause-state published after shutdown starts, (c) duplicate submission on retry, (d) restart between submit/run/complete, (e) cancel during wind-down.
+2. **Router smoke test (build 13435)**: Start with local presets, `--models-max 1`, `--no-models-autoload`. Verify explicit load/unload, wait-for-exit, and that ordinary `/v1/chat/completions` cannot auto-load while paused.
+3. **Interruption benchmark (`direct` vs. `router`)**: Simulate game start during cold load and during active generation. Measure:
+   - Time to release VRAM back to pre-load baseline.
+   - Desktop responsiveness.
+   - Orphan processes (must be 0).
+   - Lost jobs / duplicated results (must be 0).
+   - Resume latency after cooldown.
+   - Low CPU profile process priority and empty-queue unload.
+4. **Decision gate**: Adopt `router` as default if it removes meaningful lifecycle code, preserves resource policy, and matches or beats `direct` on interruption/reliability. Keep `direct` otherwise. Keep the config switch either way during migration.
+
+## 7. Reversible Migration Strategy
+
+- All SQLite schema changes are **additive** (`ALTER TABLE ... ADD COLUMN` with defaults + new `job_attempts` table + `idempotency_keys` / unique partial index).
+- Test migrations on a **copy** of `data/queue.db` before touching production.
+- Preserve a config flag (`server.backend_mode: direct`) to roll back backend lifecycle immediately without DB rollback.
+
+## 8. What the Recipe App Owns (Out of Scope Here)
+
+- Non-inference parsing/extraction runs without waiting for AI.
+- Persists import revision, task key, and returned `job_id`; polls from backend after browser close/restart; reconciles late suggestions against submitted revision without overwriting manual edits.
+- Uses `default` for normal imports and `exact` for controlled monthly-upgrade evaluations (advisory, excluded from approved recipes/learning).
+- Enforces loose outlier limits on input size, generated tasks, repeated failures, and active compute (excluding queue delay).
+- Owns source snapshots, reviewed results, corrections, and eval data; the AI queue is not the sole archive. Excludes secrets from stored requests.
+
+## 9. Remaining Open Items (Verify During Implementation/Experiment)
+
+- Confirm WSL networking mode on this Windows machine (mirrored `127.0.0.1` vs. host IP).
+- Confirm `llama-server` build `13435` router flags, unload wait-for-exit semantics, and Windows process priority behavior in the smoke test.
+- Decide exact retention/pruning window for completed jobs and idempotency keys once real volume is known (initial default: retain indefinitely).

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -19,7 +20,8 @@ from aiohttp import web
 import yaml
 
 from governor import ResourceGovernor
-from queue_db import QueueDB, QueueJob
+from model_registry import ModelPolicyError, ModelRegistry
+from queue_db import IdempotencyConflictError, QueueDB, QueueJob
 
 log = logging.getLogger("idlellm.server")
 
@@ -74,13 +76,22 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 </div>
 <script>
+function adminHeaders(extra = {}) {
+  const token = localStorage.getItem('idlellm_admin_token');
+  return token ? { ...extra, 'X-Admin-Token': token } : extra;
+}
 async function setMode(mode) {
-  await fetch('/control/mode', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({override: mode})});
+  await fetch('/control/mode', {method:'POST', headers: adminHeaders({'Content-Type':'application/json'}), body: JSON.stringify({override: mode})});
   refresh();
 }
 async function refresh() {
   try {
-    const [sResp, jResp] = await Promise.all([fetch('/control/status'), fetch('/queue/jobs?limit=15')]);
+    const [sResp, jResp] = await Promise.all([fetch('/control/status', {headers: adminHeaders()}), fetch('/queue/jobs?limit=15')]);
+    if (sResp.status === 401) {
+      document.getElementById('state').textContent = 'Auth required';
+      document.getElementById('reason').textContent = 'Set admin token in localStorage.idlellm_admin_token';
+      return;
+    }
     const s = await sResp.json();
     const j = await jResp.json();
     const stEl = document.getElementById('state');
@@ -111,11 +122,35 @@ class LocalAIProxy:
         self.cfg = cfg
         self.db = QueueDB(cfg["server"]["db_path"])
         self.governor = ResourceGovernor(cfg)
+        self.model_registry = ModelRegistry(cfg)
         self._stop_event = asyncio.Event()
         self._work_event = asyncio.Event()
         self._job_waiters: dict[str, asyncio.Event] = {}
         self._stream_waiters: dict[str, tuple[asyncio.Future[None], web.StreamResponse]] = {}
         self._current_job_id: str | None = None
+        self._current_job_task: asyncio.Task[None] | None = None
+
+    def _wake_waiter(self, job_id: str) -> None:
+        waiter = self._job_waiters.pop(job_id, None)
+        if waiter is not None:
+            waiter.set()
+
+    def _classify_preemption_reason(self) -> str:
+        reason = (self.governor.state_reason or "").lower()
+        if "manual override (paused)" in reason:
+            return "manual_pause"
+        if "heavy gpu" in reason or "cooling down" in reason:
+            return "preempted_heavy_gpu"
+        if "blocked app" in reason:
+            return "blocked_app"
+        if "active desktop" in reason:
+            return "active_desktop"
+        return "preempted_by_governor"
+
+    def _abort_if_current(self, job_id: str) -> None:
+        if self._current_job_id == job_id and self._current_job_task is not None and not self._current_job_task.done():
+            self.governor.backend.abort_hint()
+            self._current_job_task.cancel()
 
     def notify_work(self) -> None:
         self._work_event.set()
@@ -124,12 +159,14 @@ class LocalAIProxy:
         app = web.Application(client_max_size=32 * 1024 * 1024)
         app.router.add_get("/", self.handle_dashboard)
         app.router.add_get("/health", self.handle_health)
+        app.router.add_get("/capabilities", self.handle_capabilities)
         app.router.add_get("/v1/models", self.handle_models)
         app.router.add_post("/v1/chat/completions", self.handle_chat_completions)
         app.router.add_post("/queue/submit", self.handle_queue_submit)
         app.router.add_get("/queue/jobs", self.handle_queue_list)
         app.router.add_get("/queue/jobs/{job_id}", self.handle_queue_get)
         app.router.add_delete("/queue/jobs/{job_id}", self.handle_queue_cancel)
+        app.router.add_delete("/queue/groups/{group_id}", self.handle_queue_cancel_group)
         app.router.add_get("/control/status", self.handle_status)
         app.router.add_post("/control/mode", self.handle_set_mode)
         app.on_startup.append(self.on_startup)
@@ -137,13 +174,17 @@ class LocalAIProxy:
         return app
 
     async def on_startup(self, app: web.Application) -> None:
+        self._warm_cache_task = asyncio.create_task(
+            asyncio.to_thread(self.model_registry.warm_cache),
+            name="warm_model_cache",
+        )
         self._governor_task = asyncio.create_task(self.governor_loop(), name="governor_loop")
         self._worker_task = asyncio.create_task(self.worker_loop(), name="worker_loop")
 
     async def on_cleanup(self, app: web.Application) -> None:
         self._stop_event.set()
         self._work_event.set()
-        for task in (self._governor_task, self._worker_task):
+        for task in (self._governor_task, self._worker_task, self._warm_cache_task):
             task.cancel()
             try:
                 await task
@@ -179,83 +220,306 @@ class LocalAIProxy:
                 await self.governor.wait_for_state_change(timeout=2.0)
                 continue
 
-            job = self.db.dequeue_next()
+            queued = self.db.list_queued_jobs()
+            job = None
+            for candidate in queued:
+                action, reason = self.model_registry.check_dispatch_eligibility(
+                    model_policy=candidate.model_policy,
+                    resolved_model=candidate.resolved_model,
+                    model_revision=candidate.model_revision,
+                    active_alias=self.governor.active_alias,
+                )
+                if action == "fail_missing":
+                    self.db.mark_failed(
+                        candidate.id,
+                        reason or "model_revision_missing",
+                        error_code="model_revision_missing",
+                        error_retryable=False,
+                    )
+                    self._wake_waiter(candidate.id)
+                    continue
+                if action == "run":
+                    job = self.db.claim_job(candidate.id)
+                    if job is not None:
+                        break
             if job is None:
+                self._work_event.clear()
+                work_wait = asyncio.create_task(self._work_event.wait())
+                state_wait = asyncio.create_task(self.governor.wait_for_state_change(timeout=1.0))
+                done, pending = await asyncio.wait(
+                    (work_wait, state_wait),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
                 continue
 
             self._current_job_id = job.id
+            task = asyncio.create_task(self._execute_job(job), name=f"job-{job.id[:8]}")
+            self._current_job_task = task
             try:
-                await self._execute_job(job)
+                await task
+            except asyncio.CancelledError:
+                if self._stop_event.is_set():
+                    raise
+                self.db.mark_cancelled(job.id, "cancelled while running")
             finally:
+                self._current_job_task = None
                 self._current_job_id = None
-                waiter = self._job_waiters.pop(job.id, None)
-                if waiter is not None:
-                    waiter.set()
+                current = self.db.get_job(job.id)
+                # Wake synchronous waiters ONLY on terminal outcomes (never on requeue).
+                if current is None or current.status in ("completed", "failed", "cancelled"):
+                    self._wake_waiter(job.id)
+
+    def _queue_wait_timeout(self) -> float:
+        return self.cfg["queue"].get(
+            "queue_wait_timeout_seconds",
+            self.cfg["queue"].get("request_timeout_seconds", 1800),
+        )
+
+    @staticmethod
+    async def _emit_stream_error(resp: web.StreamResponse, code: str, message: str) -> None:
+        err_event = {
+            "error": {
+                "code": code,
+                "message": message,
+                "retryable": False,
+            }
+        }
+        try:
+            await resp.write(f"data: {json.dumps(err_event)}\n\n".encode("utf-8"))
+            await resp.write_eof()
+        except Exception:
+            pass
 
     async def _execute_job(self, job: QueueJob) -> None:
         srv_cfg = self.cfg["server"]
+        exec_timeout = self.cfg["queue"].get("execution_timeout_seconds", 600)
         url = f"http://{srv_cfg['backend_host']}:{srv_cfg['backend_port']}{job.endpoint}"
         payload = dict(job.payload)
-        if self.governor.active_alias:
-            payload["model"] = self.governor.active_alias
+        target_model = job.resolved_model or self.governor.active_alias
+        if target_model:
+            payload["model"] = target_model
+
+        attempt_fp = None
+        if target_model:
+            _, m_cfg = self.model_registry.find_profile_by_alias(target_model)
+            if m_cfg and m_cfg.get("path"):
+                fp = self.model_registry.get_cached_fingerprint(m_cfg["path"], compute_if_missing=False)
+                if fp is not None:
+                    attempt_fp = json.dumps(fp, sort_keys=True)
+
+        attempt_id = self.db.record_attempt_start(
+            job.id,
+            job.attempts,
+            model_revision=job.model_revision,
+            artifact_fingerprint=attempt_fp,
+            runtime_build=self.model_registry.runtime_build,
+        )
+        t0 = time.monotonic()
 
         stream_entry = self._stream_waiters.get(job.id)
         if stream_entry is not None:
-            done_future, resp = stream_entry
-            payload["stream"] = True
-            try:
-                async with aiohttp.ClientSession() as session:
-                    async with session.post(
-                        url,
-                        json=payload,
-                        timeout=aiohttp.ClientTimeout(total=600),
-                    ) as backend_resp:
-                        if backend_resp.status != 200:
-                            err_text = await backend_resp.text()
-                            self.db.mark_failed(job.id, f"backend HTTP {backend_resp.status}: {err_text}")
-                            if not done_future.done():
-                                done_future.set_exception(RuntimeError(err_text))
-                            return
-                        async for chunk in backend_resp.content.iter_any():
-                            await resp.write(chunk)
-                        await resp.write_eof()
-                        self.db.mark_completed(job.id, {"streamed": True})
+            await self._execute_stream_attempt(job, attempt_id, url, payload, exec_timeout, stream_entry, t0)
+            return
+        await self._execute_non_stream_attempt(job, attempt_id, url, payload, exec_timeout, t0)
+
+    async def _execute_stream_attempt(
+        self,
+        job: QueueJob,
+        attempt_id: int,
+        url: str,
+        payload: dict[str, Any],
+        exec_timeout: float,
+        stream_entry: tuple[asyncio.Future[None], web.StreamResponse],
+        started_monotonic: float,
+    ) -> None:
+        done_future, resp = stream_entry
+        payload["stream"] = True
+        bytes_emitted = False
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    url,
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=exec_timeout),
+                ) as backend_resp:
+                    if backend_resp.status != 200:
+                        err_text = await backend_resp.text()
+                        failed = self.db.mark_failed(
+                            job.id,
+                            f"backend HTTP {backend_resp.status}: {err_text}",
+                            error_code="backend_http_error",
+                            error_retryable=False,
+                        )
+                        self.db.record_attempt_end(
+                            attempt_id,
+                            "failed" if failed else "cancelled",
+                            error_code="backend_http_error" if failed else "cancelled",
+                            error_message=err_text,
+                        )
                         if not done_future.done():
-                            done_future.set_result(None)
+                            done_future.set_exception(RuntimeError(err_text))
                         return
-            except Exception as exc:
-                if self.governor.effective_state == "paused":
-                    self.db.requeue(job.id, "preempted while streaming")
-                else:
-                    self.db.mark_failed(job.id, str(exc))
+                    async for chunk in backend_resp.content.iter_any():
+                        bytes_emitted = True
+                        await resp.write(chunk)
+                    await resp.write_eof()
+                    prov = self.model_registry.build_provenance(
+                        model_alias=payload.get("model"),
+                        model_revision=job.model_revision,
+                        payload=payload,
+                        backend_mode=self.governor.backend.mode,
+                        duration_ms=(time.monotonic() - started_monotonic) * 1000.0,
+                    )
+                    completed = self.db.mark_completed(job.id, {"streamed": True}, provenance=prov)
+                    self.db.record_attempt_end(attempt_id, "completed" if completed else "cancelled")
+                    if not done_future.done():
+                        done_future.set_result(None)
+                    return
+        except asyncio.CancelledError:
+            self.db.mark_cancelled(job.id, "cancelled while streaming")
+            self.db.record_attempt_end(attempt_id, "cancelled", error_code="cancelled")
+            await self._emit_stream_error(resp, "cancelled", "Job cancelled while streaming")
+            if not done_future.done():
+                done_future.set_result(None)
+            raise
+        except Exception as exc:
+            if self.governor.effective_state == "paused":
+                wait_reason = self._classify_preemption_reason()
+                if bytes_emitted:
+                    await self._emit_stream_error(
+                        resp,
+                        "stream_interrupted",
+                        f"Stream interrupted after output began ({wait_reason})",
+                    )
+                    failed = self.db.mark_failed(
+                        job.id,
+                        f"stream interrupted after bytes emitted ({wait_reason})",
+                        error_code="stream_interrupted",
+                        error_retryable=False,
+                    )
+                    self.db.record_attempt_end(
+                        attempt_id,
+                        "failed" if failed else "cancelled",
+                        error_code="stream_interrupted" if failed else "cancelled",
+                        error_message=str(exc),
+                    )
+                    if not done_future.done():
+                        done_future.set_exception(exc)
+                    return
+
+                requeued = self.db.requeue(
+                    job.id,
+                    "preempted before stream output",
+                    wait_reason=wait_reason,
+                )
+                if requeued:
+                    self.db.record_attempt_end(attempt_id, "preempted", error_code=wait_reason, error_message=str(exc))
+                    # Keep done_future unresolved so the streaming waiter survives retry.
+                    return
+                self.db.mark_cancelled(job.id, "cancelled during preemption")
+                self.db.record_attempt_end(attempt_id, "cancelled", error_code="cancelled")
+                await self._emit_stream_error(resp, "cancelled", "Job cancelled during preemption")
                 if not done_future.done():
-                    done_future.set_exception(exc)
+                    done_future.set_result(None)
                 return
 
+            code = "stream_interrupted" if bytes_emitted else "backend_error"
+            if bytes_emitted:
+                await self._emit_stream_error(resp, code, str(exc))
+            failed = self.db.mark_failed(job.id, str(exc), error_code=code, error_retryable=False)
+            self.db.record_attempt_end(
+                attempt_id,
+                "failed" if failed else "cancelled",
+                error_code=code if failed else "cancelled",
+                error_message=str(exc),
+            )
+            if not done_future.done():
+                done_future.set_exception(exc)
+
+    async def _execute_non_stream_attempt(
+        self,
+        job: QueueJob,
+        attempt_id: int,
+        url: str,
+        payload: dict[str, Any],
+        exec_timeout: float,
+        started_monotonic: float,
+    ) -> None:
         payload["stream"] = False
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(
                     url,
                     json=payload,
-                    timeout=aiohttp.ClientTimeout(total=600),
+                    timeout=aiohttp.ClientTimeout(total=exec_timeout),
                 ) as backend_resp:
                     text = await backend_resp.text()
                     if backend_resp.status == 200:
                         data = json.loads(text)
-                        self.db.mark_completed(job.id, data)
+                        prov = self.model_registry.build_provenance(
+                            model_alias=payload.get("model"),
+                            model_revision=job.model_revision,
+                            payload=payload,
+                            backend_mode=self.governor.backend.mode,
+                            duration_ms=(time.monotonic() - started_monotonic) * 1000.0,
+                            response_data=data,
+                        )
+                        completed = self.db.mark_completed(job.id, data, provenance=prov)
+                        self.db.record_attempt_end(
+                            attempt_id,
+                            "completed" if completed else "cancelled",
+                            timings=prov.get("timings"),
+                            token_counts=prov.get("token_counts"),
+                        )
                         return
-                    self.db.mark_failed(job.id, f"backend HTTP {backend_resp.status}: {text}")
+                    failed = self.db.mark_failed(
+                        job.id,
+                        f"backend HTTP {backend_resp.status}: {text}",
+                        error_code="backend_http_error",
+                        error_retryable=False,
+                    )
+                    self.db.record_attempt_end(
+                        attempt_id,
+                        "failed" if failed else "cancelled",
+                        error_code="backend_http_error" if failed else "cancelled",
+                        error_message=text,
+                    )
+        except asyncio.CancelledError:
+            self.db.mark_cancelled(job.id, "cancelled while running")
+            self.db.record_attempt_end(attempt_id, "cancelled", error_code="cancelled")
+            raise
         except Exception as exc:
             # If the governor stopped llama-server mid-job (e.g. game started), requeue cleanly
+            # without consuming failure retry budget.
             if self.governor.effective_state == "paused":
-                log.info("Job %s preempted by governor; returning to queue.", job.id[:8])
-                self.db.requeue(job.id, "preempted by resource governor")
-            elif job.attempts <= self.cfg["queue"].get("max_retries", 1):
-                log.warning("Job %s transient error (%s); requeuing.", job.id[:8], exc)
-                self.db.requeue(job.id, str(exc))
+                wait_reason = self._classify_preemption_reason()
+                requeued = self.db.requeue(
+                    job.id,
+                    f"preempted by resource governor ({wait_reason})",
+                    wait_reason=wait_reason,
+                )
+                if requeued:
+                    log.info("Job %s preempted (%s); returning to queue.", job.id[:8], wait_reason)
+                    self.db.record_attempt_end(attempt_id, "preempted", error_code=wait_reason, error_message=str(exc))
+                else:
+                    log.info("Job %s was cancelled during preemption.", job.id[:8])
+                    self.db.mark_cancelled(job.id, "cancelled during preemption")
+                    self.db.record_attempt_end(attempt_id, "cancelled", error_code="cancelled")
+                return
+
+            self.db.record_attempt_end(attempt_id, "failed", error_code="backend_error", error_message=str(exc))
+            failure_count = self.db.count_failure_attempts(job.id)
+            max_retries = self.cfg["queue"].get("max_retries", 1)
+            if failure_count <= max_retries:
+                requeued = self.db.requeue(job.id, str(exc), wait_reason="retry_backoff")
+                if requeued:
+                    log.warning("Job %s transient error (%s); requeuing (failure %d/%d).", job.id[:8], exc, failure_count, max_retries)
+                else:
+                    self.db.mark_cancelled(job.id, "cancelled during retry")
             else:
-                self.db.mark_failed(job.id, str(exc))
+                self.db.mark_failed(job.id, str(exc), error_code="backend_error", error_retryable=True)
 
     async def handle_dashboard(self, request: web.Request) -> web.Response:
         return web.Response(text=DASHBOARD_HTML, content_type="text/html")
@@ -292,11 +556,22 @@ class LocalAIProxy:
         priority = int(request.headers.get("X-Queue-Priority", "0"))
         is_stream = bool(payload.get("stream", False))
 
+        try:
+            resolved = self.model_registry.resolve_policy(model_req, None)
+        except ModelPolicyError as exc:
+            return web.json_response(
+                {"error": {"code": exc.code, "message": str(exc)}},
+                status=exc.status,
+            )
+
         job = self.db.enqueue(
             endpoint="/v1/chat/completions",
             payload=payload,
             model_requested=model_req,
             priority=priority,
+            model_policy={"mode": resolved.mode} if resolved.mode != "auto" else None,
+            resolved_model=resolved.resolved_model,
+            model_revision=resolved.model_revision,
         )
 
         if is_stream:
@@ -313,13 +588,12 @@ class LocalAIProxy:
             self._stream_waiters[job.id] = (done_future, resp)
             self.notify_work()
             try:
-                timeout = self.cfg["queue"].get("request_timeout_seconds", 1800)
-                await asyncio.wait_for(done_future, timeout=timeout)
+                await asyncio.wait_for(done_future, timeout=self._queue_wait_timeout())
             except asyncio.TimeoutError:
-                self.db.cancel(job.id)
-                await resp.write(b'data: {"error":"queue timeout"}\n\n')
-                await resp.write_eof()
-            except Exception:
+                self.db.request_cancel(job.id, "queue wait timeout")
+                self._abort_if_current(job.id)
+                await self._emit_stream_error(resp, "queue_timeout", "Timed out waiting in idlellm queue")
+            except (Exception, asyncio.CancelledError):
                 pass
             finally:
                 self._stream_waiters.pop(job.id, None)
@@ -329,12 +603,12 @@ class LocalAIProxy:
         self._job_waiters[job.id] = waiter
         self.notify_work()
 
-        timeout = self.cfg["queue"].get("request_timeout_seconds", 1800)
         try:
-            await asyncio.wait_for(waiter.wait(), timeout=timeout)
+            await asyncio.wait_for(waiter.wait(), timeout=self._queue_wait_timeout())
         except asyncio.TimeoutError:
             self._job_waiters.pop(job.id, None)
-            self.db.cancel(job.id)
+            self.db.request_cancel(job.id, "queue wait timeout")
+            self._abort_if_current(job.id)
             return web.json_response(
                 {"error": {"message": "Timed out waiting in idlellm queue", "job_id": job.id}},
                 status=504,
@@ -355,19 +629,87 @@ class LocalAIProxy:
         except Exception:
             return web.json_response({"error": "Invalid JSON body"}, status=400)
 
+        if not isinstance(body, dict):
+            return web.json_response({"error": "Request body must be a JSON object"}, status=400)
+
         payload = body.get("payload") if "payload" in body else body
-        priority = int(body.get("priority", 0))
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "payload must be a JSON object"}, status=400)
+
+        raw_priority = body.get("priority", 0)
+        if isinstance(raw_priority, bool):
+            return web.json_response({"error": "priority must be an integer"}, status=400)
+        try:
+            priority = int(raw_priority)
+        except (TypeError, ValueError):
+            return web.json_response({"error": "priority must be an integer"}, status=400)
+
+        raw_client = body.get("client", "legacy")
+        if raw_client is not None and not isinstance(raw_client, str):
+            return web.json_response({"error": "client must be a string"}, status=400)
+        client = raw_client or "legacy"
+
+        for field_name in ("task", "group_id", "idempotency_key"):
+            val = body.get(field_name)
+            if val is not None and not isinstance(val, str):
+                return web.json_response({"error": f"{field_name} must be a string"}, status=400)
+
+        task = body.get("task")
+        group_id = body.get("group_id")
+        idempotency_key = body.get("idempotency_key")
+        if isinstance(idempotency_key, str) and not idempotency_key.strip():
+            return web.json_response({"error": "idempotency_key must not be empty"}, status=400)
+
+        model_policy = body.get("model_policy")
+        if model_policy is not None and not isinstance(model_policy, dict):
+            return web.json_response({"error": "model_policy must be a JSON object"}, status=400)
+
         model_req = str(payload.get("model") or "auto")
-        job = self.db.enqueue(
-            endpoint="/v1/chat/completions",
-            payload=payload,
-            model_requested=model_req,
-            priority=priority,
+        try:
+            resolved = self.model_registry.resolve_policy(model_req, model_policy)
+        except ModelPolicyError as exc:
+            return web.json_response(
+                {"error": {"code": exc.code, "message": str(exc)}},
+                status=exc.status,
+            )
+        effective_policy = model_policy if model_policy is not None else (
+            {"mode": resolved.mode} if resolved.mode != "auto" else None
         )
-        self.notify_work()
+        try:
+            job, created = self.db.enqueue_with_status(
+                endpoint="/v1/chat/completions",
+                payload=payload,
+                model_requested=model_req,
+                priority=priority,
+                client=client,
+                task=task,
+                group_id=group_id,
+                idempotency_key=idempotency_key,
+                model_policy=effective_policy,
+                resolved_model=resolved.resolved_model,
+                model_revision=resolved.model_revision,
+            )
+        except IdempotencyConflictError as exc:
+            return web.json_response(
+                {
+                    "error": {
+                        "code": "idempotency_conflict",
+                        "message": str(exc),
+                        "job_id": exc.job_id,
+                    }
+                },
+                status=409,
+            )
+        if created:
+            self.notify_work()
         return web.json_response(
-            {"job_id": job.id, "status": job.status, "queue": self.db.stats()},
-            status=202,
+            {
+                "job_id": job.id,
+                "status": job.status,
+                "deduplicated": not created,
+                "queue": self.db.stats(),
+            },
+            status=202 if created else 200,
         )
 
     async def handle_queue_list(self, request: web.Request) -> web.Response:
@@ -385,19 +727,102 @@ class LocalAIProxy:
                 "id": job.id,
                 "status": job.status,
                 "priority": job.priority,
+                "client": job.client,
+                "task": job.task,
+                "group_id": job.group_id,
+                "idempotency_key": job.idempotency_key,
+                "created_at": job.created_at,
+                "updated_at": job.updated_at,
                 "model_requested": job.model_requested,
+                "model_policy": job.model_policy,
+                "resolved_model": job.resolved_model,
+                "model_revision": job.model_revision,
+                "wait_reason": job.wait_reason,
+                "started_at": job.started_at,
+                "finished_at": job.finished_at,
                 "attempts": job.attempts,
+                "attempt_history": self.db.get_attempts(job.id),
                 "error": job.error,
+                "error_code": job.error_code,
+                "error_retryable": job.error_retryable,
+                "cancel_requested": job.cancel_requested,
+                "provenance": job.provenance,
                 "result": job.result,
             }
         )
 
     async def handle_queue_cancel(self, request: web.Request) -> web.Response:
         job_id = request.match_info["job_id"]
-        ok = self.db.cancel(job_id)
-        return web.json_response({"cancelled": ok, "job_id": job_id}, status=200 if ok else 404)
+        outcome, status = self.db.request_cancel(job_id)
+        if outcome == "not_found":
+            return web.json_response({"cancelled": False, "job_id": job_id, "error": "Job not found"}, status=404)
+        if outcome == "cancelled":
+            self._abort_if_current(job_id)
+            self._wake_waiter(job_id)
+            return web.json_response({"cancelled": True, "status": "cancelled", "job_id": job_id}, status=200)
+        return web.json_response({"cancelled": False, "status": status, "job_id": job_id}, status=200)
+
+    async def handle_queue_cancel_group(self, request: web.Request) -> web.Response:
+        group_id = request.match_info["group_id"]
+        client = request.query.get("client")
+        if not client and request.can_read_body:
+            try:
+                body = await request.json()
+            except Exception:
+                return web.json_response({"error": "Invalid JSON body"}, status=400)
+            if not isinstance(body, dict):
+                return web.json_response({"error": "Request body must be a JSON object"}, status=400)
+            if "client" in body and body["client"] is not None:
+                if not isinstance(body["client"], str):
+                    return web.json_response({"error": "client must be a string"}, status=400)
+                client = body["client"]
+        norm_client = client or "legacy"
+        cancelled_ids = self.db.cancel_group(norm_client, group_id)
+        for job_id in cancelled_ids:
+            self._abort_if_current(job_id)
+            self._wake_waiter(job_id)
+        return web.json_response(
+            {
+                "client": norm_client,
+                "group_id": group_id,
+                "cancelled_count": len(cancelled_ids),
+                "cancelled_job_ids": cancelled_ids,
+            },
+            status=200,
+        )
+
+    def _load_admin_token(self) -> str | None:
+        token_file = self.cfg.get("server", {}).get("admin_token_file")
+        if not token_file:
+            return None
+        try:
+            with open(token_file, "r", encoding="utf-8") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
+    def _is_admin_authorized(self, request: web.Request) -> bool:
+        expected = self._load_admin_token()
+        if expected is None:
+            return True
+        if expected == "":
+            # Fail closed when admin_token_file is configured but unreadable/empty.
+            return False
+        provided = request.headers.get("X-Admin-Token", "").strip()
+        if not provided:
+            auth = request.headers.get("Authorization", "").strip()
+            if auth.lower().startswith("bearer "):
+                provided = auth[7:].strip()
+        return bool(provided) and hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+    async def handle_capabilities(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            self.model_registry.capabilities_payload(backend_mode=self.governor.backend.mode)
+        )
 
     async def handle_status(self, request: web.Request) -> web.Response:
+        if not self._is_admin_authorized(request):
+            return web.json_response({"error": {"code": "unauthorized", "message": "Invalid or missing admin token"}}, status=401)
         m = self.governor.last_metrics or self.governor.sample_metrics()
         return web.json_response(
             {
@@ -421,6 +846,8 @@ class LocalAIProxy:
         )
 
     async def handle_set_mode(self, request: web.Request) -> web.Response:
+        if not self._is_admin_authorized(request):
+            return web.json_response({"error": {"code": "unauthorized", "message": "Invalid or missing admin token"}}, status=401)
         try:
             body = await request.json()
             mode = body["override"]
