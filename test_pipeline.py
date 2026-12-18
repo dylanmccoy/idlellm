@@ -42,7 +42,7 @@ def _http(method: str, url: str, body: dict | None = None, timeout: float = 10) 
 
 def test_live_proxy(base_url: str = "http://127.0.0.1:8080") -> None:
     proc = subprocess.Popen(
-        [r"D:\local-ai\.venv\Scripts\python.exe", r"D:\local-ai\server.py", "--no-tray"],
+        [r"D:\idlellm\.venv\Scripts\python.exe", r"D:\idlellm\server.py", "--no-tray"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
