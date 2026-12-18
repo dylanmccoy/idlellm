@@ -1,4 +1,4 @@
-# Local AI Queue & Resource Governor (`D:\local-ai`)
+# idlellm
 
 Resource-aware OpenAI-compatible proxy (`http://127.0.0.1:8080/v1`) backed by `llama-server.exe` (`llama.cpp` CUDA) and a persistent SQLite queue.
 

@@ -21,13 +21,13 @@ import yaml
 from governor import ResourceGovernor
 from queue_db import QueueDB, QueueJob
 
-log = logging.getLogger("local_ai.server")
+log = logging.getLogger("idlellm.server")
 
 DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8" />
-<title>Local AI Governor</title>
+<title>idlellm</title>
 <style>
   body { font-family: system-ui, -apple-system, sans-serif; background: #0f1117; color: #e6edf3; margin: 0; padding: 24px; }
   .wrap { max-width: 900px; margin: 0 auto; }
@@ -52,7 +52,7 @@ DASHBOARD_HTML = """<!doctype html>
 </head>
 <body>
 <div class="wrap">
-  <h1>Local AI Queue &amp; Resource Governor</h1>
+  <h1>idlellm</h1>
   <div class="btns" id="modeBtns">
     <button onclick="setMode('auto')" data-mode="auto">Auto</button>
     <button onclick="setMode('full')" data-mode="full">Force Full (35B GPU)</button>
@@ -266,18 +266,18 @@ class LocalAIProxy:
     async def handle_models(self, request: web.Request) -> web.Response:
         now = int(time.time())
         models = [
-            {"id": "auto", "object": "model", "created": now, "owned_by": "local-ai"},
+            {"id": "auto", "object": "model", "created": now, "owned_by": "idlellm"},
             {
                 "id": self.cfg["models"]["idle"]["alias"],
                 "object": "model",
                 "created": now,
-                "owned_by": "local-ai",
+                "owned_by": "idlellm",
             },
             {
                 "id": self.cfg["models"]["low"]["alias"],
                 "object": "model",
                 "created": now,
-                "owned_by": "local-ai",
+                "owned_by": "idlellm",
             },
         ]
         return web.json_response({"object": "list", "data": models})
@@ -336,7 +336,7 @@ class LocalAIProxy:
             self._job_waiters.pop(job.id, None)
             self.db.cancel(job.id)
             return web.json_response(
-                {"error": {"message": "Timed out waiting in local AI queue", "job_id": job.id}},
+                {"error": {"message": "Timed out waiting in idlellm queue", "job_id": job.id}},
                 status=504,
             )
 
@@ -475,7 +475,7 @@ def start_tray_icon(
         pystray.MenuItem("Open Dashboard", lambda icon, item: webbrowser.open(dashboard_url)),
         pystray.MenuItem("Quit", quit_cb),
     )
-    icon = pystray.Icon("local-ai", make_icon(colors["paused"]), "Local AI Governor", menu)
+    icon = pystray.Icon("idlellm", make_icon(colors["paused"]), "idlellm", menu)
 
     def _run() -> None:
         def _updater() -> None:
@@ -483,7 +483,7 @@ def start_tray_icon(
             while icon.visible:
                 st = proxy.governor.effective_state
                 q = proxy.db.stats()["queued"]
-                icon.title = f"Local AI: {st.upper()} ({proxy.governor.override}) | Queue: {q}"
+                icon.title = f"idlellm: {st.upper()} ({proxy.governor.override}) | Queue: {q}"
                 if st != last_state:
                     icon.icon = make_icon(colors.get(st, "#8b949e"))
                     last_state = st
@@ -503,7 +503,7 @@ def load_config(path: str) -> dict[str, Any]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Local AI Queue & Resource Governor")
+    parser = argparse.ArgumentParser(description="idlellm — Resource-aware local LLM queue & proxy")
     parser.add_argument("--config", default=r"D:\local-ai\config.yaml")
     parser.add_argument("--no-tray", action="store_true", help="Disable Windows system tray icon")
     args = parser.parse_args()
@@ -528,7 +528,7 @@ def main() -> None:
         await runner.setup()
         site = web.TCPSite(runner, host, port)
         await site.start()
-        log.info("Local AI proxy listening on http://%s:%d/v1 (dashboard: %s)", host, port, dashboard_url)
+        log.info("idlellm proxy listening on http://%s:%d/v1 (dashboard: %s)", host, port, dashboard_url)
 
     loop.run_until_complete(_start())
 
