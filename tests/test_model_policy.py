@@ -89,7 +89,52 @@ class ModelPolicyAndProvenanceTests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(resp.status, 404)
                     body = await resp.json()
                     self.assertEqual(body["error"]["code"], "model_not_found")
+                async with session.post(
+                    f"{base_url}/queue/submit",
+                    json={
+                        "client": "recipe-app",
+                        "model_policy": {"mode": "bogus"},
+                        "payload": {"messages": []},
+                    },
+                ) as bad_mode:
+                    self.assertEqual(bad_mode.status, 400)
                 self.assertEqual(proxy.db.stats()["queued"], 0)
+
+    async def test_swapped_file_at_same_path_fails_pinned_revision_no_stale_hash(self) -> None:
+        proxy = self._make_proxy()
+        proxy.model_registry.warm_cache()
+        async with run_proxy_server(proxy) as base_url:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{base_url}/queue/submit",
+                    json={
+                        "model_policy": {"mode": "default"},
+                        "payload": {"messages": [{"role": "user", "content": "hi"}]},
+                    },
+                ) as resp:
+                    self.assertEqual(resp.status, 202)
+                    job_id = (await resp.json())["job_id"]
+
+            # Replace the file in-place with different content/size (do NOT re-warm cache)
+            with open(self.cfg["models"]["idle"]["path"], "wb") as f:
+                f.write(b"GGUF-IDLE-REPLACED-NEW-MODEL")
+
+            proxy.governor.effective_state = "full"
+            proxy.governor.active_profile = "idle"
+            proxy.governor.active_alias = "qwen3.6-35b-a3b"
+            proxy.governor._state_event.set()
+            proxy.notify_work()
+
+            for _ in range(40):
+                st = proxy.db.get_job(job_id)
+                if st and st.status == "failed":
+                    break
+                await asyncio.sleep(0.025)
+
+            failed = proxy.db.get_job(job_id)
+            self.assertEqual(failed.status, "failed")  # type: ignore[union-attr]
+            self.assertEqual(failed.error_code, "model_revision_missing")  # type: ignore[union-attr]
+            self.assertEqual(len(self.backend.requests), 0)
 
     async def test_ineligible_pinned_job_does_not_block_eligible_job(self) -> None:
         proxy = self._make_proxy()

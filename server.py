@@ -163,13 +163,17 @@ class LocalAIProxy:
         return app
 
     async def on_startup(self, app: web.Application) -> None:
+        self._warm_cache_task = asyncio.create_task(
+            asyncio.to_thread(self.model_registry.warm_cache),
+            name="warm_model_cache",
+        )
         self._governor_task = asyncio.create_task(self.governor_loop(), name="governor_loop")
         self._worker_task = asyncio.create_task(self.worker_loop(), name="worker_loop")
 
     async def on_cleanup(self, app: web.Application) -> None:
         self._stop_event.set()
         self._work_event.set()
-        for task in (self._governor_task, self._worker_task):
+        for task in (self._governor_task, self._worker_task, self._warm_cache_task):
             task.cancel()
             try:
                 await task
@@ -228,7 +232,15 @@ class LocalAIProxy:
                     if job is not None:
                         break
             if job is None:
-                await self.governor.wait_for_state_change(timeout=1.0)
+                self._work_event.clear()
+                work_wait = asyncio.create_task(self._work_event.wait())
+                state_wait = asyncio.create_task(self.governor.wait_for_state_change(timeout=1.0))
+                done, pending = await asyncio.wait(
+                    (work_wait, state_wait),
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
                 continue
 
             self._current_job_id = job.id
@@ -278,10 +290,19 @@ class LocalAIProxy:
         if target_model:
             payload["model"] = target_model
 
+        attempt_fp = None
+        if target_model:
+            _, m_cfg = self.model_registry.find_profile_by_alias(target_model)
+            if m_cfg and m_cfg.get("path"):
+                fp = self.model_registry.get_cached_fingerprint(m_cfg["path"], compute_if_missing=False)
+                if fp is not None:
+                    attempt_fp = json.dumps(fp, sort_keys=True)
+
         attempt_id = self.db.record_attempt_start(
             job.id,
             job.attempts,
             model_revision=job.model_revision,
+            artifact_fingerprint=attempt_fp,
             runtime_build=self.model_registry.runtime_build,
         )
         t0 = time.monotonic()

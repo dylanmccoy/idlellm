@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 from dataclasses import dataclass
 from typing import Any
+
+log = logging.getLogger("idlellm.models")
 
 _DEFAULT_RUNTIME_BUILD = "llama.cpp-build-13435"
 
@@ -75,30 +78,37 @@ class ModelRegistry:
                 data = json.load(f)
             if isinstance(data, dict):
                 self._fingerprint_cache = data
-        except Exception:
+        except Exception as exc:
+            log.warning("Failed to load model fingerprint cache %s: %s", self._cache_path, exc)
             self._fingerprint_cache = {}
 
     def _save_cache(self) -> None:
         try:
             os.makedirs(os.path.dirname(self._cache_path) or ".", exist_ok=True)
-            with open(self._cache_path, "w", encoding="utf-8") as f:
+            tmp_path = f"{self._cache_path}.tmp"
+            with open(tmp_path, "w", encoding="utf-8") as f:
                 json.dump(self._fingerprint_cache, f, indent=2, sort_keys=True)
-        except Exception:
-            pass
+            os.replace(tmp_path, self._cache_path)
+        except Exception as exc:
+            log.warning("Failed to save model fingerprint cache %s: %s", self._cache_path, exc)
 
     def get_cached_fingerprint(self, path: str, *, compute_if_missing: bool = False) -> dict[str, Any] | None:
         """Return cached fingerprint dict for `path` (computing SHA-256 only when requested or changed)."""
-        if not path or not os.path.exists(path):
+        if not path:
             return None
-        st = os.stat(path)
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
         cached = self._fingerprint_cache.get(path)
         if cached and cached.get("size") == st.st_size and cached.get("mtime_ns") == st.st_mtime_ns:
             return dict(cached)
         if not compute_if_missing:
+            # Never return a stale SHA-256 from a different file size/mtime.
             return {
                 "size": st.st_size,
                 "mtime_ns": st.st_mtime_ns,
-                "sha256": cached.get("sha256") if cached else None,
+                "sha256": None,
             }
         sha = _compute_file_sha256(path)
         entry = {
@@ -147,6 +157,8 @@ class ModelRegistry:
         policy = model_policy or {}
         if policy:
             mode = str(policy.get("mode", "auto")).lower()
+        elif model_requested == "default":
+            mode = "default"
         elif model_requested and model_requested != "auto":
             mode = "exact"
         else:
