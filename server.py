@@ -19,7 +19,7 @@ from aiohttp import web
 import yaml
 
 from governor import ResourceGovernor
-from queue_db import QueueDB, QueueJob
+from queue_db import IdempotencyConflictError, QueueDB, QueueJob
 
 log = logging.getLogger("idlellm.server")
 
@@ -356,18 +356,48 @@ class LocalAIProxy:
             return web.json_response({"error": "Invalid JSON body"}, status=400)
 
         payload = body.get("payload") if "payload" in body else body
+        if not isinstance(payload, dict):
+            return web.json_response({"error": "payload must be a JSON object"}, status=400)
         priority = int(body.get("priority", 0))
         model_req = str(payload.get("model") or "auto")
-        job = self.db.enqueue(
-            endpoint="/v1/chat/completions",
-            payload=payload,
-            model_requested=model_req,
-            priority=priority,
-        )
-        self.notify_work()
+        client = str(body.get("client") or "legacy")
+        task = body.get("task")
+        group_id = body.get("group_id")
+        idempotency_key = body.get("idempotency_key")
+        model_policy = body.get("model_policy")
+        try:
+            job, created = self.db.enqueue_with_status(
+                endpoint="/v1/chat/completions",
+                payload=payload,
+                model_requested=model_req,
+                priority=priority,
+                client=client,
+                task=task,
+                group_id=group_id,
+                idempotency_key=idempotency_key,
+                model_policy=model_policy,
+            )
+        except IdempotencyConflictError as exc:
+            return web.json_response(
+                {
+                    "error": {
+                        "code": "idempotency_conflict",
+                        "message": str(exc),
+                        "job_id": exc.job_id,
+                    }
+                },
+                status=409,
+            )
+        if created:
+            self.notify_work()
         return web.json_response(
-            {"job_id": job.id, "status": job.status, "queue": self.db.stats()},
-            status=202,
+            {
+                "job_id": job.id,
+                "status": job.status,
+                "deduplicated": not created,
+                "queue": self.db.stats(),
+            },
+            status=202 if created else 200,
         )
 
     async def handle_queue_list(self, request: web.Request) -> web.Response:
@@ -385,9 +415,22 @@ class LocalAIProxy:
                 "id": job.id,
                 "status": job.status,
                 "priority": job.priority,
+                "client": job.client,
+                "task": job.task,
+                "group_id": job.group_id,
                 "model_requested": job.model_requested,
+                "model_policy": job.model_policy,
+                "resolved_model": job.resolved_model,
+                "model_revision": job.model_revision,
+                "wait_reason": job.wait_reason,
+                "started_at": job.started_at,
+                "finished_at": job.finished_at,
                 "attempts": job.attempts,
                 "error": job.error,
+                "error_code": job.error_code,
+                "error_retryable": job.error_retryable,
+                "cancel_requested": job.cancel_requested,
+                "provenance": job.provenance,
                 "result": job.result,
             }
         )

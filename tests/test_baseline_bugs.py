@@ -192,10 +192,7 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
             proxy.db.close()
 
     async def test_bug3_duplicate_job_creation_on_retried_submit(self) -> None:
-        """Baseline: POST /queue/submit creates a new job ID on every retry.
-
-        Target (T4): same (client, idempotency_key) + same payload returns original job_id.
-        """
+        """FIXED in T4: same (client, idempotency_key) + same payload returns original job_id."""
         proxy = self._make_proxy_with_fake_gov()
         proxy.governor.effective_state = "paused"
         async with run_proxy_server(proxy) as base_url:
@@ -207,11 +204,15 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
             async with aiohttp.ClientSession() as session:
                 async with session.post(f"{base_url}/queue/submit", json=body) as r1:
                     self.assertEqual(r1.status, 202)
-                    j1 = (await r1.json())["job_id"]
+                    d1 = await r1.json()
+                    j1 = d1["job_id"]
+                    self.assertFalse(d1["deduplicated"])
                 async with session.post(f"{base_url}/queue/submit", json=body) as r2:
-                    self.assertEqual(r2.status, 202)
-                    j2 = (await r2.json())["job_id"]
-            self.assertNotEqual(j1, j2, "BASELINE BUG: retry created a duplicate job ID")
+                    self.assertEqual(r2.status, 200)
+                    d2 = await r2.json()
+                    j2 = d2["job_id"]
+                    self.assertTrue(d2["deduplicated"])
+            self.assertEqual(j1, j2, "T4 FIX: retry must return the original job ID")
 
     async def test_bug4_delete_fails_on_running_job(self) -> None:
         """Baseline: DELETE /queue/jobs/{id} returns 404 for running jobs.

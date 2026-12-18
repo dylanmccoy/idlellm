@@ -1,0 +1,177 @@
+"""T4 tests: additive SQLite migration, idempotency, conflict 409, and terminal-state guards."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import sqlite3
+import unittest
+
+import aiohttp
+
+from queue_db import IdempotencyConflictError, QueueDB
+from server import LocalAIProxy
+from tests.test_helpers import make_temp_dir, make_test_config, run_proxy_server
+
+PROD_DB_PATH = r"D:\idlellm\data\queue.db"
+
+
+class QueueMigrationAndIdempotencyTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmp = make_temp_dir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_migration_on_copy_of_existing_prod_db(self) -> None:
+        """Migrating a temporary copy of data/queue.db preserves all existing rows."""
+        if not os.path.exists(PROD_DB_PATH):
+            self.skipTest("Production queue.db not present")
+        copy_path = os.path.join(self.tmp.name, "queue-copy.db")
+        shutil.copy2(PROD_DB_PATH, copy_path)
+        for suffix in ("-wal", "-shm"):
+            src = PROD_DB_PATH + suffix
+            if os.path.exists(src):
+                shutil.copy2(src, copy_path + suffix)
+
+        src_conn = sqlite3.connect(f"file:{copy_path}?mode=ro", uri=True)
+        before_count = src_conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        src_conn.close()
+
+        db = QueueDB(copy_path)
+        try:
+            after_jobs = db.list_jobs(limit=10000)
+            self.assertEqual(len(after_jobs), before_count)
+            for summary in after_jobs:
+                job = db.get_job(summary["id"])
+                self.assertIsNotNone(job)
+                self.assertEqual(job.client, "legacy")  # type: ignore[union-attr]
+            # Verify job_attempts table exists and is usable
+            if after_jobs:
+                self.assertEqual(db.get_attempts(after_jobs[0]["id"]), [])
+        finally:
+            db.close()
+
+    def test_idempotency_and_conflict_and_legacy_no_key(self) -> None:
+        db = QueueDB(os.path.join(self.tmp.name, "idem.db"))
+        try:
+            payload_a = {"model": "auto", "messages": [{"role": "user", "content": "a"}]}
+            payload_b = {"model": "auto", "messages": [{"role": "user", "content": "b"}]}
+
+            j1, c1 = db.enqueue_with_status(
+                "/v1/chat/completions", payload_a, client="app1", idempotency_key="k1"
+            )
+            j2, c2 = db.enqueue_with_status(
+                "/v1/chat/completions", payload_a, client="app1", idempotency_key="k1"
+            )
+            self.assertTrue(c1)
+            self.assertFalse(c2)
+            self.assertEqual(j1.id, j2.id)
+
+            # Same key under a different client is distinct
+            j3, c3 = db.enqueue_with_status(
+                "/v1/chat/completions", payload_a, client="app2", idempotency_key="k1"
+            )
+            self.assertTrue(c3)
+            self.assertNotEqual(j1.id, j3.id)
+
+            # Same (client, key) with changed payload raises IdempotencyConflictError
+            with self.assertRaises(IdempotencyConflictError) as ctx:
+                db.enqueue_with_status(
+                    "/v1/chat/completions", payload_b, client="app1", idempotency_key="k1"
+                )
+            self.assertEqual(ctx.exception.job_id, j1.id)
+
+            # Without idempotency_key, always creates a new job
+            j4 = db.enqueue("/v1/chat/completions", payload_a)
+            j5 = db.enqueue("/v1/chat/completions", payload_a)
+            self.assertNotEqual(j4.id, j5.id)
+        finally:
+            db.close()
+
+    def test_terminal_state_guards_prevent_late_overwrite(self) -> None:
+        db = QueueDB(os.path.join(self.tmp.name, "guards.db"))
+        try:
+            j_cancel = db.enqueue("/v1/chat/completions", {"model": "auto", "messages": []})
+            self.assertTrue(db.mark_cancelled(j_cancel.id, "user cancel"))
+            self.assertFalse(db.mark_completed(j_cancel.id, {"late": True}))
+            self.assertFalse(db.mark_failed(j_cancel.id, "late fail"))
+            self.assertEqual(db.get_job(j_cancel.id).status, "cancelled")  # type: ignore[union-attr]
+            self.assertIsNone(db.get_job(j_cancel.id).result)  # type: ignore[union-attr]
+
+            j_done = db.enqueue("/v1/chat/completions", {"model": "auto", "messages": []})
+            self.assertTrue(db.mark_completed(j_done.id, {"ok": True}))
+            self.assertFalse(db.mark_failed(j_done.id, "late error"))
+            self.assertFalse(db.mark_cancelled(j_done.id, "late cancel"))
+            self.assertEqual(db.get_job(j_done.id).status, "completed")  # type: ignore[union-attr]
+
+            j_fail = db.enqueue("/v1/chat/completions", {"model": "auto", "messages": []})
+            self.assertTrue(db.mark_failed(j_fail.id, "boom", error_code="backend_error", error_retryable=False))
+            self.assertFalse(db.mark_completed(j_fail.id, {"ok": True}))
+            self.assertEqual(db.get_job(j_fail.id).status, "failed")  # type: ignore[union-attr]
+        finally:
+            db.close()
+
+    def test_job_attempts_history_and_cancel_requested_recovery(self) -> None:
+        db_path = os.path.join(self.tmp.name, "attempts.db")
+        db = QueueDB(db_path)
+        job = db.enqueue("/v1/chat/completions", {"model": "auto", "messages": []}, client="recipe")
+        claimed = db.dequeue_next()
+        self.assertIsNotNone(claimed)
+        att_id = db.record_attempt_start(
+            job.id,
+            1,
+            model_revision="rev1",
+            artifact_fingerprint="sha256:abc",
+            runtime_build="13435",
+        )
+        db.record_attempt_end(att_id, "preempted", error_code="preempted_heavy_gpu")
+        # Simulate cancel_requested set right before crash
+        db._conn.execute("UPDATE jobs SET cancel_requested = 1 WHERE id = ?", (job.id,))
+        db._conn.commit()
+        db.close()
+
+        db2 = QueueDB(db_path)
+        try:
+            recovered = db2.get_job(job.id)
+            self.assertEqual(recovered.status, "cancelled")  # type: ignore[union-attr]
+            attempts = db2.get_attempts(job.id)
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(attempts[0]["outcome"], "preempted")
+            self.assertEqual(attempts[0]["model_revision"], "rev1")
+        finally:
+            db2.close()
+
+    async def test_http_submit_409_conflict(self) -> None:
+        cfg = make_test_config(self.tmp.name, backend_port=1)
+        proxy = LocalAIProxy(cfg)
+        proxy.governor.effective_state = "paused"
+        async with run_proxy_server(proxy) as base_url:
+            body1 = {
+                "client": "recipe-app",
+                "idempotency_key": "k-http",
+                "payload": {"model": "auto", "messages": [{"role": "user", "content": "1"}]},
+            }
+            body2 = {
+                "client": "recipe-app",
+                "idempotency_key": "k-http",
+                "payload": {"model": "auto", "messages": [{"role": "user", "content": "2"}]},
+            }
+            async with aiohttp.ClientSession() as session:
+                async with session.post(f"{base_url}/queue/submit", json=body1) as r1:
+                    self.assertEqual(r1.status, 202)
+                    j1 = (await r1.json())["job_id"]
+                async with session.post(f"{base_url}/queue/submit", json=body1) as r2:
+                    self.assertEqual(r2.status, 200)
+                    d2 = await r2.json()
+                    self.assertEqual(d2["job_id"], j1)
+                    self.assertTrue(d2["deduplicated"])
+                async with session.post(f"{base_url}/queue/submit", json=body2) as r3:
+                    self.assertEqual(r3.status, 409)
+                    d3 = await r3.json()
+                    self.assertEqual(d3["error"]["code"], "idempotency_conflict")
+                    self.assertEqual(d3["error"]["job_id"], j1)
+
+
+if __name__ == "__main__":
+    unittest.main()
