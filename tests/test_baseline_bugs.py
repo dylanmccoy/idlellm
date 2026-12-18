@@ -165,10 +165,7 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
                 await preempt_runner.cleanup()
 
     async def test_bug2_shutdown_starts_before_paused_state_published(self) -> None:
-        """Baseline: governor.reconcile() calls stop_backend() before setting effective_state = 'paused'.
-
-        Target (T2): publish effective_state = 'paused' BEFORE initiating backend shutdown.
-        """
+        """FIXED in T2: governor.reconcile() publishes effective_state = 'paused' BEFORE stopping backend."""
         proxy = LocalAIProxy(self.cfg)
         try:
             proxy.governor.effective_state = "full"
@@ -186,7 +183,7 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
             proxy.governor.stop_backend = spy_stop  # type: ignore[method-assign]
             await proxy.governor.reconcile(queue_has_work=True)
 
-            self.assertEqual(observed_states, ["full"], "BASELINE BUG: state was still 'full' when stop started")
+            self.assertEqual(observed_states, ["paused"], "T2 FIX: paused state must be published before stop")
             self.assertEqual(proxy.governor.effective_state, "paused")
         finally:
             proxy.governor.close()

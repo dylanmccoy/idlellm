@@ -3,6 +3,7 @@ server:
   port: 8080
   backend_host: 127.0.0.1
   backend_port: 8081
+  backend_mode: direct
   llama_server_path: D:\idlellm\bin\llama-server.exe
   db_path: D:\idlellm\data\queue.db
   log_dir: D:\idlellm\logs

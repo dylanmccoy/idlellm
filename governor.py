@@ -6,14 +6,14 @@ import asyncio
 import ctypes
 import logging
 import os
-import subprocess
 import time
 from dataclasses import dataclass
 from typing import Any
 
-import aiohttp
 import psutil
 import pynvml
+
+from backend_adapter import BackendAdapter, DirectBackendAdapter, PRIORITY_MAP, create_backend_adapter
 
 log = logging.getLogger("idlellm.governor")
 
@@ -33,13 +33,6 @@ def get_windows_idle_seconds() -> float:
     return 0.0
 
 
-PRIORITY_MAP = {
-    "idle": getattr(subprocess, "IDLE_PRIORITY_CLASS", 0x00000040),
-    "below_normal": getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000),
-    "normal": getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0x00000020),
-}
-
-
 @dataclass
 class SystemMetrics:
     idle_seconds: float
@@ -52,16 +45,16 @@ class SystemMetrics:
 
 
 class ResourceGovernor:
-    """Monitors Windows idle/GPU state and controls the active llama-server process."""
+    """Monitors Windows idle/GPU state and controls the active backend adapter."""
 
-    def __init__(self, cfg: dict[str, Any]) -> None:
+    def __init__(self, cfg: dict[str, Any], backend: BackendAdapter | None = None) -> None:
         self.cfg = cfg
+        self.backend: BackendAdapter = backend if backend is not None else create_backend_adapter(cfg)
         self.override: str = "auto"  # auto | paused | low | full
         self.effective_state: str = "paused"  # paused | low | full
         self.state_reason: str = "startup"
         self.active_profile: str | None = None
         self.active_alias: str | None = None
-        self.proc: subprocess.Popen[bytes] | None = None
         self.last_metrics: SystemMetrics | None = None
 
         self._nvml_ok = False
@@ -72,9 +65,19 @@ class ResourceGovernor:
         self._heavy_cooldown_until = 0.0
         self._idle_ready_since: float | None = None
         self._queue_empty_since: float | None = None
-        self._proc_lock = asyncio.Lock()
         self._state_event = asyncio.Event()
-        self._log_file = None
+
+    @property
+    def proc(self) -> Any:
+        """Backward-compatible accessor for the direct backend subprocess."""
+        if isinstance(self.backend, DirectBackendAdapter):
+            return self.backend.proc
+        return None
+
+    @proc.setter
+    def proc(self, value: Any) -> None:
+        if isinstance(self.backend, DirectBackendAdapter):
+            self.backend.proc = value
 
     def _init_nvml(self) -> None:
         try:
@@ -114,7 +117,7 @@ class ResourceGovernor:
         vram_used_mb = 0
         external_vram_mb = 0
         gpu_power_w = 0.0
-        own_pid = self.proc.pid if self.proc and self.proc.poll() is None else -1
+        own_pid = self.backend.active_info().pid or -1
 
         if self._nvml_ok and self._nvml_handle is not None:
             try:
@@ -171,7 +174,7 @@ class ResourceGovernor:
             self._idle_ready_since = None
             return "paused", f"blocked app running: {', '.join(metrics.blocklist_hits)}"
 
-        own_running = self.proc is not None and self.proc.poll() is None
+        own_running = self.backend.is_loaded()
         gpu_busy_external = (
             metrics.external_vram_mb >= heavy_cfg.get("external_vram_threshold_mb", 4500)
             or (not own_running and metrics.gpu_util_percent >= heavy_cfg.get("gpu_util_threshold_percent", 25))
@@ -228,15 +231,17 @@ class ResourceGovernor:
         self.state_reason = reason
 
         if desired_state == "paused":
-            if self.proc is not None and self.proc.poll() is None:
-                log.info("Stopping llama-server (%s)", reason)
-                await self.stop_backend()
+            # Publish paused intent BEFORE stopping the backend so in-flight handlers
+            # deterministically classify the resulting interruption as preemption.
             changed = self.effective_state != "paused"
             self.effective_state = "paused"
             self.active_profile = None
             self.active_alias = None
             if changed:
                 self._state_event.set()
+            if self.backend.is_loaded():
+                log.info("Stopping backend (%s)", reason)
+                await self.stop_backend()
             return False
 
         target_profile = "idle" if desired_state == "full" else "low"
@@ -249,15 +254,14 @@ class ResourceGovernor:
 
         # If queue is empty past grace period in auto mode, keep VRAM free
         if self.override == "auto" and not queue_has_work:
-            own_running = self.proc is not None and self.proc.poll() is None
-            if not own_running:
+            if not self.backend.is_loaded():
                 self.effective_state = "paused"
                 self.state_reason = "idle (queue empty, keeping VRAM free)"
                 self.active_profile = None
                 self.active_alias = None
                 return False
 
-        if self.active_profile != target_profile or self.proc is None or self.proc.poll() is not None:
+        if self.active_profile != target_profile or not self.backend.is_loaded():
             ok = await self.ensure_backend(target_profile)
             if not ok:
                 self.effective_state = "paused"
@@ -280,101 +284,22 @@ class ResourceGovernor:
             pass
 
     def stop_backend_sync(self) -> None:
-        proc = self.proc
-        self.proc = None
         self.active_profile = None
         self.active_alias = None
-        if proc is not None and proc.poll() is None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=5)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=3)
-                except Exception:
-                    pass
-        if self._log_file is not None:
-            try:
-                self._log_file.close()
-            except Exception:
-                pass
-            self._log_file = None
+        self.backend.unload_sync()
 
     async def stop_backend(self) -> None:
-        async with self._proc_lock:
-            await asyncio.to_thread(self.stop_backend_sync)
+        self.active_profile = None
+        self.active_alias = None
+        await self.backend.unload()
 
     async def ensure_backend(self, profile: str) -> bool:
-        async with self._proc_lock:
-            if self.active_profile == profile and self.proc is not None and self.proc.poll() is None:
-                return True
-
-            await asyncio.to_thread(self.stop_backend_sync)
-
-            srv_cfg = self.cfg["server"]
-            m_cfg = self.cfg["models"][profile]
-            model_path = m_cfg["path"]
-            if not os.path.exists(model_path):
-                log.error("Model file missing: %s", model_path)
-                return False
-
-            cmd = [
-                srv_cfg["llama_server_path"],
-                "-m", model_path,
-                "--alias", m_cfg["alias"],
-                "--host", srv_cfg["backend_host"],
-                "--port", str(srv_cfg["backend_port"]),
-                "--n-gpu-layers", str(m_cfg["ngl"]),
-                "--ctx-size", str(m_cfg["ctx_size"]),
-                "--flash-attn", str(m_cfg["flash_attn"]),
-                "--cache-type-k", str(m_cfg["cache_type_k"]),
-                "--cache-type-v", str(m_cfg["cache_type_v"]),
-                "--load-mode", str(m_cfg.get("load_mode", "none")),
-                "--threads", str(m_cfg["threads"]),
-                "--parallel", str(m_cfg.get("parallel", 1)),
-            ]
-            if m_cfg.get("jinja", True):
-                cmd.append("--jinja")
-            for arg in m_cfg.get("extra_args", []):
-                cmd.append(str(arg))
-
-            os.makedirs(srv_cfg["log_dir"], exist_ok=True)
-            log_path = os.path.join(srv_cfg["log_dir"], f"llama-server-{profile}.log")
-            self._log_file = open(log_path, "ab")
-            creationflags = PRIORITY_MAP.get(m_cfg.get("process_priority", "normal"), PRIORITY_MAP["normal"])
-            creationflags |= getattr(subprocess, "CREATE_NO_WINDOW", 0)
-
-            log.info("Starting llama-server (%s -> %s)...", profile, m_cfg["alias"])
-            self.proc = subprocess.Popen(
-                cmd,
-                stdout=self._log_file,
-                stderr=subprocess.STDOUT,
-                creationflags=creationflags,
-            )
-
-            health_url = f"http://{srv_cfg['backend_host']}:{srv_cfg['backend_port']}/health"
-            deadline = time.monotonic() + srv_cfg.get("backend_startup_timeout_seconds", 90)
-            async with aiohttp.ClientSession() as session:
-                while time.monotonic() < deadline:
-                    if self.proc.poll() is not None:
-                        log.error("llama-server exited early with code %s (see %s)", self.proc.returncode, log_path)
-                        self.stop_backend_sync()
-                        return False
-                    try:
-                        async with session.get(health_url, timeout=aiohttp.ClientTimeout(total=2)) as resp:
-                            if resp.status == 200:
-                                log.info("llama-server (%s) ready in VRAM/RAM.", m_cfg["alias"])
-                                self.active_profile = profile
-                                self.active_alias = m_cfg["alias"]
-                                return True
-                    except Exception:
-                        pass
-                    await asyncio.sleep(0.5)
-
-            log.error("Timed out waiting for llama-server (%s) health check.", profile)
-            self.stop_backend_sync()
-            return False
+        ok = await self.backend.ensure_loaded(profile)
+        if ok:
+            info = self.backend.active_info()
+            self.active_profile = info.profile or profile
+            self.active_alias = info.alias or self.cfg["models"][profile]["alias"]
+        return ok
 
     def set_override(self, mode: str) -> None:
         if mode not in ("auto", "paused", "low", "full"):
