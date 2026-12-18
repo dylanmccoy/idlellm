@@ -4,6 +4,8 @@ server:
   backend_host: 127.0.0.1
   backend_port: 8081
   backend_mode: direct
+  # Optional local admin token file for gating /control/* endpoints (unset = open local access)
+  # admin_token_file: D:\idlellm\data\admin.token
   llama_server_path: D:\idlellm\bin\llama-server.exe
   db_path: D:\idlellm\data\queue.db
   log_dir: D:\idlellm\logs

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
 import json
 import logging
 import os
@@ -75,13 +76,17 @@ DASHBOARD_HTML = """<!doctype html>
   </div>
 </div>
 <script>
+function adminHeaders(extra = {}) {
+  const token = localStorage.getItem('idlellm_admin_token');
+  return token ? { ...extra, 'X-Admin-Token': token } : extra;
+}
 async function setMode(mode) {
-  await fetch('/control/mode', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({override: mode})});
+  await fetch('/control/mode', {method:'POST', headers: adminHeaders({'Content-Type':'application/json'}), body: JSON.stringify({override: mode})});
   refresh();
 }
 async function refresh() {
   try {
-    const [sResp, jResp] = await Promise.all([fetch('/control/status'), fetch('/queue/jobs?limit=15')]);
+    const [sResp, jResp] = await Promise.all([fetch('/control/status', {headers: adminHeaders()}), fetch('/queue/jobs?limit=15')]);
     const s = await sResp.json();
     const j = await jResp.json();
     const stEl = document.getElementById('state');
@@ -149,6 +154,7 @@ class LocalAIProxy:
         app = web.Application(client_max_size=32 * 1024 * 1024)
         app.router.add_get("/", self.handle_dashboard)
         app.router.add_get("/health", self.handle_health)
+        app.router.add_get("/capabilities", self.handle_capabilities)
         app.router.add_get("/v1/models", self.handle_models)
         app.router.add_post("/v1/chat/completions", self.handle_chat_completions)
         app.router.add_post("/queue/submit", self.handle_queue_submit)
@@ -780,7 +786,39 @@ class LocalAIProxy:
             status=200,
         )
 
+    def _load_admin_token(self) -> str | None:
+        token_file = self.cfg.get("server", {}).get("admin_token_file")
+        if not token_file:
+            return None
+        try:
+            with open(token_file, "r", encoding="utf-8") as f:
+                token = f.read().strip()
+            return token or None
+        except OSError:
+            return ""
+
+    def _is_admin_authorized(self, request: web.Request) -> bool:
+        expected = self._load_admin_token()
+        if expected is None:
+            return True
+        if expected == "":
+            # Fail closed when admin_token_file is configured but unreadable/empty.
+            return False
+        provided = request.headers.get("X-Admin-Token", "").strip()
+        if not provided:
+            auth = request.headers.get("Authorization", "").strip()
+            if auth.lower().startswith("bearer "):
+                provided = auth[7:].strip()
+        return bool(provided) and hmac.compare_digest(provided, expected)
+
+    async def handle_capabilities(self, request: web.Request) -> web.Response:
+        return web.json_response(
+            self.model_registry.capabilities_payload(backend_mode=self.governor.backend.mode)
+        )
+
     async def handle_status(self, request: web.Request) -> web.Response:
+        if not self._is_admin_authorized(request):
+            return web.json_response({"error": {"code": "unauthorized", "message": "Invalid or missing admin token"}}, status=401)
         m = self.governor.last_metrics or self.governor.sample_metrics()
         return web.json_response(
             {
@@ -804,6 +842,8 @@ class LocalAIProxy:
         )
 
     async def handle_set_mode(self, request: web.Request) -> web.Response:
+        if not self._is_admin_authorized(request):
+            return web.json_response({"error": {"code": "unauthorized", "message": "Invalid or missing admin token"}}, status=401)
         try:
             body = await request.json()
             mode = body["override"]
