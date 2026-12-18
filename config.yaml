@@ -67,5 +67,7 @@ governor:
 
 queue:
   request_timeout_seconds: 1800
+  queue_wait_timeout_seconds: 1800
+  execution_timeout_seconds: 600
   max_retries: 1
   default_profile: auto

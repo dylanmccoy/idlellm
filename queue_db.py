@@ -476,6 +476,79 @@ class QueueDB:
             self._conn.commit()
             return cur.rowcount > 0
 
+    def request_cancel(self, job_id: str, reason: str = "cancelled by client") -> tuple[str, str]:
+        """Request immediate best-effort cancellation for a job.
+
+        Returns `(outcome, status)` where `outcome` is one of:
+        - `'not_found'` (status `''`)
+        - `'cancelled'` (transitioned from queued/running/cancel_requested -> cancelled)
+        - `'already_terminal'` (status is completed/failed/cancelled)
+        """
+        now = time.time()
+        with self._lock:
+            row = self._conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            if row is None:
+                return "not_found", ""
+            status = row["status"]
+            if status in TERMINAL_STATUSES:
+                return "already_terminal", status
+            cur = self._conn.execute(
+                f"""
+                UPDATE jobs
+                SET status = 'cancelled',
+                    updated_at = ?,
+                    finished_at = COALESCE(finished_at, ?),
+                    cancel_requested = 1,
+                    wait_reason = NULL,
+                    error = ?
+                WHERE id = ? AND status IN {NON_TERMINAL_SQL}
+                """,
+                (now, now, reason, job_id),
+            )
+            self._conn.commit()
+            if cur.rowcount > 0:
+                return "cancelled", "cancelled"
+            latest = self._conn.execute("SELECT status FROM jobs WHERE id = ?", (job_id,)).fetchone()
+            return "already_terminal", (latest["status"] if latest else status)
+
+    def cancel_group(self, client: str, group_id: str, reason: str = "cancelled by group") -> list[str]:
+        """Cancel all queued/running jobs in `(client, group_id)` and return their IDs."""
+        now = time.time()
+        with self._lock:
+            rows = self._conn.execute(
+                f"""
+                SELECT id FROM jobs
+                WHERE client = ? AND group_id = ? AND status IN {NON_TERMINAL_SQL}
+                """,
+                (client, group_id),
+            ).fetchall()
+            job_ids = [r["id"] for r in rows]
+            if job_ids:
+                self._conn.execute(
+                    f"""
+                    UPDATE jobs
+                    SET status = 'cancelled',
+                        updated_at = ?,
+                        finished_at = COALESCE(finished_at, ?),
+                        cancel_requested = 1,
+                        wait_reason = NULL,
+                        error = ?
+                    WHERE client = ? AND group_id = ? AND status IN {NON_TERMINAL_SQL}
+                    """,
+                    (now, now, reason, client, group_id),
+                )
+                self._conn.commit()
+            return job_ids
+
+    def count_failure_attempts(self, job_id: str) -> int:
+        """Count non-preemption failed attempts (preemption consumes zero retry budget)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM job_attempts WHERE job_id = ? AND outcome = 'failed'",
+                (job_id,),
+            ).fetchone()
+            return int(row["c"]) if row else 0
+
     def record_attempt_start(
         self,
         job_id: str,
