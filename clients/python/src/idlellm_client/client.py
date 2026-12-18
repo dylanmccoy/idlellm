@@ -81,6 +81,7 @@ class IdleLLMClient:
         *,
         body: dict[str, Any] | None = None,
         is_job_lookup: bool = False,
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(
@@ -89,10 +90,14 @@ class IdleLLMClient:
             headers=self._headers(json_body=body is not None),
             method=method,
         )
+        effective_timeout = self.timeout if timeout is None else timeout
         try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+            with urllib.request.urlopen(req, timeout=effective_timeout) as resp:
                 raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
+                try:
+                    return json.loads(raw) if raw else {}
+                except json.JSONDecodeError as exc:
+                    raise IdleLLMError(f"Malformed JSON response from {self.base_url}{path}: {exc}") from exc
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", errors="replace")
             try:
@@ -135,7 +140,7 @@ class IdleLLMClient:
     ) -> dict[str, Any]:
         """Submit a durable job to `POST /queue/submit`."""
         body: dict[str, Any] = {
-            "client": client or self.client,
+            "client": self.client if client is None else client,
             "priority": priority,
             "payload": payload,
         }
@@ -149,10 +154,10 @@ class IdleLLMClient:
             body["model_policy"] = model_policy
         return self._request("POST", "/queue/submit", body=body)
 
-    def get_job(self, job_id: str) -> dict[str, Any]:
+    def get_job(self, job_id: str, *, timeout: float | None = None) -> dict[str, Any]:
         """Fetch current job state, result, error metadata, and provenance."""
         safe_id = urllib.parse.quote(job_id, safe="")
-        return self._request("GET", f"/queue/jobs/{safe_id}", is_job_lookup=True)
+        return self._request("GET", f"/queue/jobs/{safe_id}", is_job_lookup=True, timeout=timeout)
 
     def cancel_job(self, job_id: str) -> dict[str, Any]:
         """Request best-effort immediate cancellation of a queued or running job."""
@@ -162,7 +167,7 @@ class IdleLLMClient:
     def cancel_group(self, group_id: str, *, client: str | None = None) -> dict[str, Any]:
         """Cancel all queued and running jobs belonging to `(client, group_id)`."""
         safe_group = urllib.parse.quote(group_id, safe="")
-        norm_client = urllib.parse.quote(client or self.client, safe="")
+        norm_client = urllib.parse.quote(self.client if client is None else client, safe="")
         return self._request("DELETE", f"/queue/groups/{safe_group}?client={norm_client}")
 
     def wait_for_job(
@@ -179,19 +184,26 @@ class IdleLLMClient:
         are retried safely without resubmitting the job.
         """
         deadline = (time.monotonic() + timeout) if timeout is not None else None
-        delay = max(0.01, poll_interval)
+        base_delay = min(max(0.01, max_interval), max(0.01, poll_interval))
+        delay = base_delay
         while True:
+            req_timeout = self.timeout
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise PollTimeoutError(f"Timed out waiting for job {job_id}")
+                req_timeout = min(self.timeout, remaining)
             try:
-                job = self.get_job(job_id)
+                job = self.get_job(job_id, timeout=req_timeout)
                 if job.get("status") in TERMINAL_STATUSES:
                     return job
-                delay = max(0.01, poll_interval)
+                delay = base_delay
             except (JobNotFoundError, UnauthorizedError):
                 raise
             except IdleLLMError as exc:
                 if exc.status is not None and exc.status not in _TRANSIENT_HTTP_STATUSES:
                     raise
-                delay = min(max_interval, delay * 2.0)
+                delay = min(max(0.01, max_interval), delay * 2.0)
 
             if deadline is not None:
                 remaining = deadline - time.monotonic()

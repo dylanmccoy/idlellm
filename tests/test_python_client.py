@@ -99,12 +99,12 @@ class PythonClientIntegrationTests(unittest.IsolatedAsyncioTestCase):
             orig_get = client2.get_job
             calls = 0
 
-            def flaky_get(jid: str):
+            def flaky_get(jid: str, *, timeout: float | None = None):
                 nonlocal calls
                 calls += 1
                 if calls == 1:
                     raise IdleLLMError("simulated poll drop")
-                return orig_get(jid)
+                return orig_get(jid, timeout=timeout)
 
             client2.get_job = flaky_get  # type: ignore[method-assign]
 
@@ -145,6 +145,28 @@ class PythonClientIntegrationTests(unittest.IsolatedAsyncioTestCase):
             c_res = await asyncio.to_thread(client2.cancel_group, "g-cancel")
             self.assertEqual(c_res["cancelled_count"], 1)
             self.assertEqual(c_res["cancelled_job_ids"], [g_sub["job_id"]])
+
+            # Single job cancel API smoke test
+            s_sub = await asyncio.to_thread(client2.submit, {"messages": []})
+            p2.governor.effective_state = "paused"
+            sc_res = await asyncio.to_thread(client2.cancel_job, s_sub["job_id"])
+            self.assertTrue(sc_res["cancelled"])
+            self.assertEqual(sc_res["status"], "cancelled")
+
+            # Transient 503 during polling retries cleanly without resubmitting
+            retry_calls = 0
+
+            def flaky_503(jid: str, *, timeout: float | None = None):
+                nonlocal retry_calls
+                retry_calls += 1
+                if retry_calls == 1:
+                    raise IdleLLMError("service unavailable", status=503)
+                return orig_get(jid, timeout=timeout)
+
+            client2.get_job = flaky_503  # type: ignore[method-assign]
+            polled = await asyncio.to_thread(client2.wait_for_job, job_id, poll_interval=0.01, timeout=2.0)
+            self.assertEqual(polled["status"], "completed")
+            self.assertEqual(retry_calls, 2)
 
 
 if __name__ == "__main__":
