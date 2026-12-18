@@ -15,7 +15,7 @@ import aiohttp
 import psutil
 import pynvml
 
-log = logging.getLogger("local_ai.governor")
+log = logging.getLogger("idlellm.governor")
 
 
 class _LASTINPUTINFO(ctypes.Structure):

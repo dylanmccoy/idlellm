@@ -1,4 +1,4 @@
-"""CLI control helper for the Local AI Queue & Resource Governor."""
+"""CLI control helper for idlellm."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ def _req(method: str, path: str, body: dict | None = None) -> dict:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Control Local AI Governor")
+    parser = argparse.ArgumentParser(description="Control idlellm")
     parser.add_argument("command", choices=["status", "auto", "full", "low", "pause", "queue"])
     args = parser.parse_args()
 
