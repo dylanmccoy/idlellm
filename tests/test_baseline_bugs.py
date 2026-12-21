@@ -107,7 +107,7 @@ class BaselineBugReproductionTests(unittest.IsolatedAsyncioTestCase):
         proxy.governor.active_alias = self.cfg["models"]["idle"]["alias"]
         proxy.governor.sample_metrics = lambda: make_metrics(idle_seconds=300.0)  # type: ignore[method-assign]
 
-        async def fake_reconcile(queue_has_work: bool) -> bool:
+        async def fake_reconcile(queue_has_work: bool, *, job_running: bool = False) -> bool:
             return proxy.governor.effective_state != "paused"
 
         proxy.governor.reconcile = fake_reconcile  # type: ignore[method-assign]

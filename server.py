@@ -48,6 +48,7 @@ DASHBOARD_HTML = """<!doctype html>
   th { color: #8b949e; font-weight: 500; }
   .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; }
   .st-full { background: #1b4721; color: #56d364; }
+  .st-coding { background: #14355e; color: #79c0ff; }
   .st-low { background: #4d3800; color: #e3b341; }
   .st-paused { background: #491a1c; color: #ff7b72; }
 </style>
@@ -57,7 +58,8 @@ DASHBOARD_HTML = """<!doctype html>
   <h1>idlellm</h1>
   <div class="btns" id="modeBtns">
     <button onclick="setMode('auto')" data-mode="auto">Auto</button>
-    <button onclick="setMode('full')" data-mode="full">Force Full (35B GPU)</button>
+    <button onclick="setMode('coding')" data-mode="coding">Coding</button>
+    <button onclick="setMode('full')" data-mode="full">Force Full (GPU)</button>
     <button onclick="setMode('low')" data-mode="low">Force Low (4B CPU)</button>
     <button onclick="setMode('paused')" data-mode="paused">Pause &amp; Free VRAM</button>
   </div>
@@ -193,13 +195,21 @@ class LocalAIProxy:
         self.governor.close()
         self.db.close()
 
+    def _has_work(self) -> bool:
+        # A request pinned to the CPU model must not keep the GPU warm.
+        primary_only = self.governor.override == "coding" or (
+            self.governor.override == "auto"
+            and self.cfg["governor"].get("browsing_behavior", "paused") == "paused"
+            and os.path.exists(self.cfg["models"]["idle"]["path"])
+        )
+        exclude = self.cfg["models"]["low"]["alias"] if primary_only else None
+        return self.db.has_work(exclude_queued_alias=exclude)
+
     async def governor_loop(self) -> None:
         interval = self.cfg["governor"].get("poll_interval_seconds", 3)
         while not self._stop_event.is_set():
             try:
-                stats = self.db.stats()
-                has_work = (stats["queued"] + stats["running"]) > 0 or bool(self._stream_waiters)
-                await self.governor.reconcile(has_work)
+                await self.governor.reconcile(self._has_work(), job_running=self._current_job_id is not None)
             except Exception as exc:
                 log.exception("Governor loop error: %s", exc)
             await self.governor.wait_for_state_change(timeout=interval)
@@ -215,12 +225,16 @@ class LocalAIProxy:
                     pass
                 continue
 
-            ready = await self.governor.reconcile(queue_has_work=True)
+            ready = await self.governor.reconcile(queue_has_work=self._has_work())
             if not ready:
                 await self.governor.wait_for_state_change(timeout=2.0)
                 continue
 
             queued = self.db.list_queued_jobs()
+            if self.governor.override == "coding":
+                # Stable sort keeps priority/FIFO within each group. Include both
+                # kinds of live Chat Completions clients ahead of async jobs.
+                queued.sort(key=lambda j: j.id not in self._job_waiters and j.id not in self._stream_waiters)
             job = None
             for candidate in queued:
                 action, reason = self.model_registry.check_dispatch_eligibility(
@@ -879,6 +893,7 @@ def start_tray_icon(
 
     colors = {
         "full": "#3fb950",
+        "coding": "#58a6ff",
         "low": "#d29922",
         "paused": "#f85149",
     }
@@ -889,13 +904,17 @@ def start_tray_icon(
             loop.call_soon_threadsafe(proxy.notify_work)
         return _inner
 
+    tray_stopping = threading.Event()
+
     def quit_cb(icon, item):
+        tray_stopping.set()
         icon.stop()
         loop.call_soon_threadsafe(loop.stop)
 
     menu = pystray.Menu(
         pystray.MenuItem("Mode: Auto", set_mode_cb("auto"), checked=lambda item: proxy.governor.override == "auto"),
-        pystray.MenuItem("Force Full (35B GPU)", set_mode_cb("full"), checked=lambda item: proxy.governor.override == "full"),
+        pystray.MenuItem("Mode: Coding", set_mode_cb("coding"), checked=lambda item: proxy.governor.override == "coding"),
+        pystray.MenuItem("Force Full (GPU)", set_mode_cb("full"), checked=lambda item: proxy.governor.override == "full"),
         pystray.MenuItem("Force Low (4B CPU)", set_mode_cb("low"), checked=lambda item: proxy.governor.override == "low"),
         pystray.MenuItem("Pause & Free VRAM", set_mode_cb("paused"), checked=lambda item: proxy.governor.override == "paused"),
         pystray.Menu.SEPARATOR,
@@ -904,22 +923,21 @@ def start_tray_icon(
     )
     icon = pystray.Icon("idlellm", make_icon(colors["paused"]), "idlellm", menu)
 
-    def _run() -> None:
-        def _updater() -> None:
-            last_state = None
-            while icon.visible:
-                st = proxy.governor.effective_state
-                q = proxy.db.stats()["queued"]
-                icon.title = f"idlellm: {st.upper()} ({proxy.governor.override}) | Queue: {q}"
-                if st != last_state:
-                    icon.icon = make_icon(colors.get(st, "#8b949e"))
-                    last_state = st
-                time.sleep(2)
+    def _updater(icon) -> None:
+        icon.visible = True
+        last_state = None
+        while icon.visible and not tray_stopping.is_set():
+            st = proxy.governor.effective_state
+            mode = proxy.governor.override
+            q = proxy.db.stats()["queued"]
+            icon.title = f"idlellm: {st.upper()} ({mode}) | Queue: {q}"
+            if (st, mode) != last_state:
+                icon.icon = make_icon(colors.get(st, "#8b949e"))
+                icon.update_menu()
+                last_state = (st, mode)
+            tray_stopping.wait(2)
 
-        threading.Thread(target=_updater, daemon=True).start()
-        icon.run()
-
-    t = threading.Thread(target=_run, daemon=True)
+    t = threading.Thread(target=icon.run, kwargs={"setup": _updater}, daemon=True)
     t.start()
     return t
 

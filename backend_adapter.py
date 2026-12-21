@@ -23,6 +23,17 @@ PRIORITY_MAP = {
 }
 
 
+def profile_config(cfg: dict[str, Any], profile: str) -> dict[str, Any]:
+    """Coding changes the primary model's launch settings, never its identity."""
+    if profile != "coding":
+        return cfg["models"][profile]
+    primary = cfg["models"]["idle"]
+    overrides = primary.get("coding", {})
+    if {"alias", "path", "revision"} & overrides.keys():
+        raise ValueError("Coding overrides cannot change the primary model or revision")
+    return {**primary, **overrides}
+
+
 @dataclass(frozen=True)
 class ActiveBackendInfo:
     """Snapshot of the currently loaded backend state."""
@@ -114,7 +125,7 @@ class DirectBackendAdapter(BackendAdapter):
             await asyncio.to_thread(self.unload_sync)
 
             srv_cfg = self.cfg["server"]
-            m_cfg = self.cfg["models"][profile]
+            m_cfg = profile_config(self.cfg, profile)
             model_path = m_cfg["path"]
             if not os.path.exists(model_path):
                 log.error("Model file missing: %s", model_path)
@@ -235,10 +246,11 @@ def _apply_windows_priority(pid: int | None, priority_name: str, *, include_chil
         log.debug("Unable to set process priority (%s) on pid=%s: %s", priority_name, pid, exc)
 
 
-def render_router_preset_ini(cfg: dict[str, Any]) -> str:
+def render_router_preset_ini(cfg: dict[str, Any], *, coding: bool = False) -> str:
     """Render an INI preset file for `llama-server --models-preset`."""
     lines: list[str] = []
-    for m_cfg in cfg.get("models", {}).values():
+    for profile in cfg["models"]:
+        m_cfg = profile_config(cfg, "coding" if coding and profile == "idle" else profile)
         alias = m_cfg["alias"]
         lines.append(f"[{alias}]")
         lines.append(f"model = {m_cfg['path']}")
@@ -312,21 +324,21 @@ class RouterBackendAdapter(BackendAdapter):
             backend_mode=self.mode,
         )
 
-    def _write_preset_file(self) -> str:
+    def _write_preset_file(self, *, coding: bool) -> str:
         srv_cfg = self.cfg["server"]
         os.makedirs(srv_cfg["log_dir"], exist_ok=True)
         preset_path = os.path.join(srv_cfg["log_dir"], "router-models.ini")
         with open(preset_path, "w", encoding="utf-8") as f:
-            f.write(render_router_preset_ini(self.cfg))
+            f.write(render_router_preset_ini(self.cfg, coding=coding))
         self._preset_path = preset_path
         return preset_path
 
-    async def _ensure_router_running(self) -> bool:
+    async def _ensure_router_running(self, *, coding: bool) -> bool:
         if self._router_alive():
             return True
 
         srv_cfg = self.cfg["server"]
-        preset_path = self._write_preset_file()
+        preset_path = self._write_preset_file(coding=coding)
         cmd = [
             srv_cfg["llama_server_path"],
             "--models-preset", preset_path,
@@ -389,12 +401,16 @@ class RouterBackendAdapter(BackendAdapter):
             if self.active_profile == profile and self._router_alive():
                 return True
 
-            m_cfg = self.cfg["models"][profile]
+            m_cfg = profile_config(self.cfg, profile)
             if not os.path.exists(m_cfg["path"]):
                 log.error("Model file missing: %s", m_cfg["path"])
                 return False
 
-            if not await self._ensure_router_running():
+            # The router reads its preset at launch. Both modes use one public alias.
+            coding = profile == "coding"
+            if self._router_alive() and coding != (self.active_profile == "coding"):
+                await asyncio.to_thread(self.unload_sync)
+            if not await self._ensure_router_running(coding=coding):
                 return False
 
             alias = m_cfg["alias"]
@@ -405,7 +421,7 @@ class RouterBackendAdapter(BackendAdapter):
                 if not unloaded:
                     log.warning("Router unload API failed during switch; restarting router process.")
                     await asyncio.to_thread(self.unload_sync)
-                    if not await self._ensure_router_running():
+                    if not await self._ensure_router_running(coding=coding):
                         return False
 
             priority_name = m_cfg.get("process_priority", "normal")

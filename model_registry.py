@@ -346,6 +346,8 @@ class ModelRegistry:
                     "available": exists,
                     "artifact_fingerprint": fp,
                     "ctx_size": m_cfg.get("ctx_size"),
+                    "coding_ctx_size": m_cfg.get("coding", {}).get("ctx_size", m_cfg.get("ctx_size"))
+                    if profile == "idle" else None,
                     "process_priority": m_cfg.get("process_priority", "normal"),
                     "supported_operations": [
                         "structured_generation",

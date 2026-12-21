@@ -19,7 +19,7 @@ Scope: Shared Windows desktop inference service (`D:\local-ai`). Recipe-app resp
   - Recipe-specific logic or dependencies inside `D:\local-ai`.
   - Evaluating `llama-swap`, `Ollama`, `LocalAI`, or `LiteLLM` unless the `direct` vs. `router` trial exposes a concrete gap.
 
-## 2. Current Baseline (Verified in Repo)
+## 2. Original baseline before implementation
 
 | Component | Current file | Verified behavior / gap |
 | --- | --- | --- |
@@ -63,6 +63,14 @@ Scope: Shared Windows desktop inference service (`D:\local-ai`). Recipe-app resp
 - **Queue wait vs. execution timeout**: Separate `queue_wait_timeout_seconds` (hours allowed for async jobs) from `execution_timeout_seconds`.
 - **Sync waiters (`/v1/chat/completions`, `stream: false`)**: Wake **only** on a terminal state (`completed`, `failed`, `cancelled`) or the caller's own timeout — never on intermediate requeue after preemption.
 - **Streaming (`/v1/chat/completions`, `stream: true`)**: If interrupted after chunks have been emitted, send a clear terminal SSE error event (`error.code = "stream_interrupted_preempted"`) and do **not** silently retry in a way that duplicates emitted text.
+
+### 3.4.1 Coding and background profiles
+
+- The tray, CLI, dashboard and `POST /control/mode` accept `coding`. Auto remains the startup mode. Both modes load on demand and honor heavy-use checks. Manual `full` and `low` remain unconditional.
+- Auto uses `models.idle` after the configured idle threshold and hysteresis. Coding overlays `models.idle.coding` on the same model while permitting active desktop input. The two profiles share the alias `muse-glimmer-1.5` and artifact identity. The direct backend reloads on a profile change. The router rebuilds its preset. The CPU profile stays `qwen3-4b`.
+- `GET /capabilities` reports the primary model's `ctx_size` (8192) and `coding_ctx_size` (32768). The status endpoint returns `override: coding` even when `effective_state` is `paused` between requests. When loaded, the effective state and active profile are both `coding`.
+- Coding prioritizes live Chat Completions waiters, then asynchronous jobs. Each group preserves descending priority and FIFO. The next eligible job uses the selected profile. Safety pauses still preempt a running request.
+- Empty-queue grace is 30 seconds in Auto and 120 seconds in Coding. Jobs pinned to the CPU model do not hold the GPU open. Both modes check GPU use before loading, external VRAM where reported, free VRAM and the process blocklist. The default minimum free VRAM is 2048 MiB.
 
 ### 3.5 Model Selection, Pinning & Monthly Swaps
 - Three `model_policy.mode` values:

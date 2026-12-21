@@ -319,6 +319,20 @@ class QueueDB:
         )
         return job
 
+    def has_work(self, *, exclude_queued_alias: str | None = None) -> bool:
+        """Running jobs always count. Ignore queued jobs pinned to an unavailable profile."""
+        with self._lock:
+            return self._conn.execute(
+                """
+                SELECT 1 FROM jobs
+                WHERE status = 'running'
+                   OR (status = 'queued' AND cancel_requested = 0
+                       AND (? IS NULL OR resolved_model IS NULL OR resolved_model != ?))
+                LIMIT 1
+                """,
+                (exclude_queued_alias, exclude_queued_alias),
+            ).fetchone() is not None
+
     def list_queued_jobs(self) -> list[QueueJob]:
         """Return all non-cancelled queued jobs in priority/FIFO dispatch order."""
         with self._lock:

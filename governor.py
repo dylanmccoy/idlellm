@@ -13,7 +13,7 @@ from typing import Any
 import psutil
 import pynvml
 
-from backend_adapter import BackendAdapter, create_backend_adapter
+from backend_adapter import BackendAdapter, create_backend_adapter, profile_config
 
 log = logging.getLogger("idlellm.governor")
 
@@ -50,8 +50,8 @@ class ResourceGovernor:
     def __init__(self, cfg: dict[str, Any], backend: BackendAdapter | None = None) -> None:
         self.cfg = cfg
         self.backend: BackendAdapter = backend if backend is not None else create_backend_adapter(cfg)
-        self.override: str = "auto"  # auto | paused | low | full
-        self.effective_state: str = "paused"  # paused | low | full
+        self.override: str = "auto"
+        self.effective_state: str = "paused"
         self.state_reason: str = "startup"
         self.active_profile: str | None = None
         self.active_alias: str | None = None
@@ -66,6 +66,7 @@ class ResourceGovernor:
         self._idle_ready_since: float | None = None
         self._queue_empty_since: float | None = None
         self._state_event = asyncio.Event()
+        self._reconcile_lock = asyncio.Lock()
 
     def _init_nvml(self) -> None:
         try:
@@ -131,7 +132,9 @@ class ResourceGovernor:
                                 seen_pids[p.pid] = max(seen_pids.get(p.pid, 0), used)
                     except Exception:
                         pass
-                external_vram_mb = sum(seen_pids.values())
+                # On WDDM per-process memory may be unavailable. Before loading,
+                # all allocations are external, including desktop allocations.
+                external_vram_mb = vram_used_mb if own_pid == -1 else sum(seen_pids.values())
             except Exception as exc:
                 log.debug("NVML sample error: %s", exc)
 
@@ -148,8 +151,8 @@ class ResourceGovernor:
         return metrics
 
     def evaluate_desired_state(self, metrics: SystemMetrics, queue_has_work: bool) -> tuple[str, str]:
-        """Determine desired state ('paused' | 'low' | 'full') and human-readable reason."""
-        if self.override != "auto":
+        """Auto and Coding both honor GPU pressure, blocklists and cooldown."""
+        if self.override not in ("auto", "coding"):
             return self.override, f"manual override ({self.override})"
 
         gov_cfg = self.cfg["governor"]
@@ -162,9 +165,12 @@ class ResourceGovernor:
             self._idle_ready_since = None
             return "paused", f"blocked app running: {', '.join(metrics.blocklist_hits)}"
 
-        own_running = self.backend.is_loaded()
+        own_running = self.backend.active_info().pid is not None
+        free_mb = metrics.vram_total_mb - metrics.vram_used_mb
+        low_headroom = metrics.vram_total_mb > 0 and free_mb < heavy_cfg.get("min_free_vram_mb", 0)
         gpu_busy_external = (
-            metrics.external_vram_mb >= heavy_cfg.get("external_vram_threshold_mb", 4500)
+            low_headroom
+            or metrics.external_vram_mb >= heavy_cfg.get("external_vram_threshold_mb", 4500)
             or (not own_running and metrics.gpu_util_percent >= heavy_cfg.get("gpu_util_threshold_percent", 25))
         )
 
@@ -177,12 +183,21 @@ class ResourceGovernor:
             self._heavy_cooldown_until = now + heavy_cfg.get("cooldown_after_heavy_seconds", 20)
             self._idle_ready_since = None
             return "paused", (
-                f"heavy GPU load detected (ext VRAM {metrics.external_vram_mb} MB, GPU {metrics.gpu_util_percent}%)"
+                f"heavy GPU load detected (ext VRAM {metrics.external_vram_mb} MB, "
+                f"free {free_mb} MB, GPU {metrics.gpu_util_percent}%)"
             )
 
         if now < self._heavy_cooldown_until:
             self._idle_ready_since = None
             return "paused", "cooling down after heavy GPU activity"
+
+        if gpu_busy_external and not own_running:
+            # Do not start a model between two samples confirming a busy GPU.
+            return "paused", "checking GPU activity before loading"
+
+        if self.override == "coding":
+            grace = gov_cfg.get("coding_unload_grace_seconds", 120)
+            return self._on_demand_state("coding", "coding", queue_has_work, now, grace, "coding enabled")
 
         idle_thresh = gov_cfg.get("idle_threshold_seconds", 180)
         if metrics.idle_seconds < idle_thresh:
@@ -192,28 +207,38 @@ class ResourceGovernor:
                 return "low", f"active desktop ({metrics.idle_seconds:.0f}s idle) -> low profile"
             return "paused", f"active desktop ({metrics.idle_seconds:.0f}s idle < {idle_thresh}s)"
 
-        # User is idle; require brief hysteresis before loading heavy 18 GB model
+        # Require brief hysteresis before loading the primary model.
         if self._idle_ready_since is None:
             self._idle_ready_since = now
         hyst = gov_cfg.get("idle_enter_hysteresis_seconds", 15)
         if (now - self._idle_ready_since) < hyst:
-            return self.effective_state if self.effective_state != "full" else "full", "entering idle hysteresis"
+            return "paused", "entering idle hysteresis"
 
+        grace = gov_cfg.get("queue_empty_unload_grace_seconds", 120)
+        return self._on_demand_state(
+            "full", "idle", queue_has_work, now, grace, f"PC idle ({metrics.idle_seconds:.0f}s)"
+        )
+
+    def _on_demand_state(
+        self, state: str, profile: str, queue_has_work: bool, now: float, grace: float, reason: str
+    ) -> tuple[str, str]:
         if not queue_has_work:
-            if not own_running:
-                return "paused", "idle (queue empty, keeping VRAM free)"
+            if not self.backend.is_loaded() or self.active_profile != profile:
+                return "paused", f"{reason} (no work, keeping VRAM free)"
             if self._queue_empty_since is None:
                 self._queue_empty_since = now
-            grace = gov_cfg.get("queue_empty_unload_grace_seconds", 120)
             if (now - self._queue_empty_since) >= grace:
-                return "paused", f"idle (queue empty for {grace}s, unloading VRAM)"
-        else:
-            self._queue_empty_since = None
+                return "paused", f"{reason} (queue empty for {grace}s, unloading VRAM)"
+            return state, f"{reason} (keeping warm for {grace - (now - self._queue_empty_since):.0f}s)"
+        self._queue_empty_since = None
+        return state, reason
 
-        return "full", f"PC idle ({metrics.idle_seconds:.0f}s)"
-
-    async def reconcile(self, queue_has_work: bool) -> bool:
+    async def reconcile(self, queue_has_work: bool, *, job_running: bool = False) -> bool:
         """Sample metrics, compute desired state, and start/stop llama-server if needed."""
+        async with self._reconcile_lock:
+            return await self._reconcile(queue_has_work, job_running)
+
+    async def _reconcile(self, queue_has_work: bool, job_running: bool) -> bool:
         metrics = self.sample_metrics()
         desired_state, reason = self.evaluate_desired_state(metrics, queue_has_work)
         self.state_reason = reason
@@ -232,13 +257,17 @@ class ResourceGovernor:
                 await self.stop_backend()
             return False
 
-        target_profile = "idle" if desired_state == "full" else "low"
-        if not os.path.exists(self.cfg["models"][target_profile]["path"]):
+        target_profile = "idle" if desired_state == "full" else desired_state
+        if target_profile != "coding" and not os.path.exists(self.cfg["models"][target_profile]["path"]):
             fallback = "low" if target_profile == "idle" else "idle"
             if os.path.exists(self.cfg["models"][fallback]["path"]):
                 log.warning("Model for '%s' not found; falling back to '%s'.", target_profile, fallback)
                 target_profile = fallback
-        model_cfg = self.cfg["models"][target_profile]
+        model_cfg = profile_config(self.cfg, target_profile)
+
+        if job_running and self.backend.is_loaded() and self.active_profile != target_profile:
+            self.state_reason = f"finishing current request before switching to {target_profile}"
+            return False
 
         # If queue is empty past grace period in auto mode, keep VRAM free
         if self.override == "auto" and not queue_has_work:
@@ -250,10 +279,7 @@ class ResourceGovernor:
                 return False
 
         if self.active_profile != target_profile or not self.backend.is_loaded():
-            ok = await self.ensure_backend(target_profile)
-            if not ok:
-                self.effective_state = "paused"
-                self.state_reason = f"failed to start {target_profile} backend"
+            if not await self._load_while_allowed(target_profile, desired_state):
                 return False
 
         changed = self.effective_state != desired_state
@@ -263,6 +289,35 @@ class ResourceGovernor:
         if changed:
             self._state_event.set()
         return True
+
+    async def _load_while_allowed(self, profile: str, state: str) -> bool:
+        """Monitor desktop and GPU pressure even during a long cold start."""
+        mode = self.override
+        self.effective_state = "paused"
+        self.active_alias = self.active_profile = None
+        self.state_reason = f"loading {profile}"
+        loading = asyncio.create_task(self.ensure_backend(profile))
+        try:
+            while True:
+                await asyncio.wait({loading}, timeout=1)
+                if mode != self.override:
+                    self.state_reason = "mode changed while loading"
+                    break
+                if loading.done() and not loading.result():
+                    self.state_reason = f"failed to start {profile} backend"
+                    break
+                current, reason = self.evaluate_desired_state(self.sample_metrics(), queue_has_work=True)
+                if current != state:
+                    self.state_reason = reason
+                    break
+                if loading.done():
+                    return True
+        finally:
+            if not loading.done():
+                loading.cancel()
+                await asyncio.gather(loading, return_exceptions=True)
+        await self.stop_backend()
+        return False
 
     async def wait_for_state_change(self, timeout: float = 2.0) -> None:
         self._state_event.clear()
@@ -286,11 +341,14 @@ class ResourceGovernor:
         if ok:
             info = self.backend.active_info()
             self.active_profile = info.profile or profile
-            self.active_alias = info.alias or self.cfg["models"][profile]["alias"]
+            self.active_alias = info.alias or profile_config(self.cfg, profile)["alias"]
         return ok
 
     def set_override(self, mode: str) -> None:
-        if mode not in ("auto", "paused", "low", "full"):
+        if mode not in ("auto", "coding", "paused", "low", "full"):
             raise ValueError(f"Invalid mode: {mode}")
+        if mode != self.override:
+            self._idle_ready_since = None
+            self._queue_empty_since = None
         self.override = mode
         self._state_event.set()

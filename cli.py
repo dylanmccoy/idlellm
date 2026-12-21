@@ -20,7 +20,7 @@ def _req(method: str, path: str, body: dict | None = None) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Control idlellm")
-    parser.add_argument("command", choices=["status", "auto", "full", "low", "pause", "queue"])
+    parser.add_argument("command", choices=["status", "auto", "coding", "full", "low", "pause", "queue"])
     args = parser.parse_args()
 
     try:

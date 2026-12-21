@@ -31,7 +31,7 @@ class FakeAdapter(BackendAdapter):
         self.load_calls.append(profile)
         self.loaded = True
         self.profile = profile
-        self.alias = self.cfg["models"][profile]["alias"]
+        self.alias = self.cfg["models"]["idle" if profile == "coding" else profile]["alias"]
         return True
 
     async def unload(self) -> None:
