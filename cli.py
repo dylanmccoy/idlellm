@@ -7,6 +7,8 @@ import json
 import sys
 import urllib.request
 
+from coding_context import CODING_CONTEXTS
+
 BASE = "http://127.0.0.1:8080"
 
 
@@ -20,18 +22,25 @@ def _req(method: str, path: str, body: dict | None = None) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Control idlellm")
-    parser.add_argument("command", choices=["status", "auto", "full", "low", "pause", "queue"])
+    parser.add_argument("command", choices=["status", "auto", "coding", "full", "low", "pause", "queue"])
+    parser.add_argument(
+        "context", nargs="?", type=str.lower, choices=CODING_CONTEXTS,
+        help="Coding only. " + ", ".join(f"{k} = {v.label}" for k, v in CODING_CONTEXTS.items()),
+    )
     args = parser.parse_args()
+    if args.context and args.command != "coding":
+        parser.error("context is only valid with coding")
 
     try:
         if args.command == "status":
             print(json.dumps(_req("GET", "/control/status"), indent=2))
         elif args.command == "queue":
             print(json.dumps(_req("GET", "/queue/jobs?limit=20"), indent=2))
-        elif args.command == "pause":
-            print(json.dumps(_req("POST", "/control/mode", {"override": "paused"}), indent=2))
         else:
-            print(json.dumps(_req("POST", "/control/mode", {"override": args.command}), indent=2))
+            body = {"override": "paused" if args.command == "pause" else args.command}
+            if args.context:
+                body["coding_context"] = args.context
+            print(json.dumps(_req("POST", "/control/mode", body), indent=2))
     except Exception as exc:
         print(f"Error contacting {BASE}: {exc}", file=sys.stderr)
         sys.exit(1)

@@ -39,7 +39,7 @@ class PythonClientIntegrationTests(unittest.IsolatedAsyncioTestCase):
         proxy.governor.effective_state = "paused"
         proxy.governor.sample_metrics = lambda: make_metrics(idle_seconds=0.0)  # type: ignore[method-assign]
 
-        async def fake_reconcile(queue_has_work: bool) -> bool:
+        async def fake_reconcile(queue_has_work: bool, *, job_running: bool = False) -> bool:
             return proxy.governor.effective_state != "paused"
 
         proxy.governor.reconcile = fake_reconcile  # type: ignore[method-assign]
