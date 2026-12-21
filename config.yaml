@@ -28,7 +28,9 @@ models:
     extra_args: ["--no-mmproj", "--temp", "1.0", "--top-p", "0.95", "--top-k", "64", "--min-p", "0", "--reasoning-effort", "low"]
     # Same model and revision. Only launch settings change in Coding mode.
     coding:
-      ctx_size: 32768
+      ctx_size: 262144
+      cache_type_k: q8_0
+      cache_type_v: q8_0
       threads: 8
       process_priority: normal
       extra_args: ["--no-mmproj", "--temp", "1.0", "--top-p", "0.95", "--top-k", "64", "--min-p", "0", "--reasoning-effort", "high"]

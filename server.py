@@ -19,6 +19,7 @@ import aiohttp
 from aiohttp import web
 import yaml
 
+from coding_context import CODING_CONTEXTS
 from governor import ResourceGovernor
 from model_registry import ModelPolicyError, ModelRegistry
 from queue_db import IdempotencyConflictError, QueueDB, QueueJob
@@ -99,7 +100,8 @@ async function refresh() {
     const stEl = document.getElementById('state');
     stEl.innerHTML = `<span class="pill st-${s.effective_state}">${s.effective_state.toUpperCase()}</span> <small style="font-size:12px;color:#8b949e">(${s.override})</small>`;
     document.getElementById('reason').textContent = s.state_reason;
-    document.getElementById('model').textContent = s.loaded_model || 'Unloaded';
+    const context = s.active_coding_context ? ' · ' + s.active_coding_context.toUpperCase() : '';
+    document.getElementById('model').textContent = (s.loaded_model || 'Unloaded') + context;
     document.getElementById('idle').textContent = `User idle: ${Math.round(s.metrics.idle_seconds)}s`;
     document.getElementById('vram').textContent = `${s.metrics.vram_used_mb} / ${s.metrics.vram_total_mb} MB`;
     document.getElementById('gpu').textContent = `GPU ${s.metrics.gpu_util_percent}% | ${s.metrics.gpu_power_w.toFixed(0)}W | Ext VRAM ${s.metrics.external_vram_mb} MB`;
@@ -841,6 +843,8 @@ class LocalAIProxy:
         return web.json_response(
             {
                 "override": self.governor.override,
+                "coding_context": self.governor.coding_context,
+                "active_coding_context": self.governor.active_coding_context,
                 "effective_state": self.governor.effective_state,
                 "state_reason": self.governor.state_reason,
                 "loaded_model": self.governor.active_alias,
@@ -865,9 +869,15 @@ class LocalAIProxy:
         try:
             body = await request.json()
             mode = body["override"]
-            self.governor.set_override(mode)
+            self.governor.set_override(mode, body.get("coding_context"))
             self.notify_work()
-            return web.json_response({"override": self.governor.override})
+            result = {"override": self.governor.override}
+            if mode == "coding":
+                key = self.governor.coding_context
+                result["coding_context"] = key
+                if key in CODING_CONTEXTS:
+                    result["coding_context_label"] = CODING_CONTEXTS[key].label
+            return web.json_response(result)
         except Exception as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
@@ -898,11 +908,17 @@ def start_tray_icon(
         "paused": "#f85149",
     }
 
-    def set_mode_cb(mode: str):
+    def set_mode_cb(mode: str, context: str | None = None):
         def _inner(icon, item):
-            loop.call_soon_threadsafe(proxy.governor.set_override, mode)
+            loop.call_soon_threadsafe(proxy.governor.set_override, mode, context)
             loop.call_soon_threadsafe(proxy.notify_work)
         return _inner
+
+    def context_item(key: str):
+        return pystray.MenuItem(
+            CODING_CONTEXTS[key].label, set_mode_cb("coding", key),
+            checked=lambda item: proxy.governor.coding_context == key, radio=True,
+        )
 
     tray_stopping = threading.Event()
 
@@ -914,6 +930,7 @@ def start_tray_icon(
     menu = pystray.Menu(
         pystray.MenuItem("Mode: Auto", set_mode_cb("auto"), checked=lambda item: proxy.governor.override == "auto"),
         pystray.MenuItem("Mode: Coding", set_mode_cb("coding"), checked=lambda item: proxy.governor.override == "coding"),
+        pystray.MenuItem("Coding context", pystray.Menu(*(context_item(key) for key in CODING_CONTEXTS))),
         pystray.MenuItem("Force Full (GPU)", set_mode_cb("full"), checked=lambda item: proxy.governor.override == "full"),
         pystray.MenuItem("Force Low (4B CPU)", set_mode_cb("low"), checked=lambda item: proxy.governor.override == "low"),
         pystray.MenuItem("Pause & Free VRAM", set_mode_cb("paused"), checked=lambda item: proxy.governor.override == "paused"),
@@ -929,12 +946,14 @@ def start_tray_icon(
         while icon.visible and not tray_stopping.is_set():
             st = proxy.governor.effective_state
             mode = proxy.governor.override
+            context = proxy.governor.coding_context
             q = proxy.db.stats()["queued"]
-            icon.title = f"idlellm: {st.upper()} ({mode}) | Queue: {q}"
-            if (st, mode) != last_state:
+            selection = f"coding {context}" if mode == "coding" else mode
+            icon.title = f"idlellm: {st.upper()} ({selection}) | Queue: {q}"
+            if (st, mode, context) != last_state:
                 icon.icon = make_icon(colors.get(st, "#8b949e"))
                 icon.update_menu()
-                last_state = (st, mode)
+                last_state = (st, mode, context)
             tray_stopping.wait(2)
 
     t = threading.Thread(target=icon.run, kwargs={"setup": _updater}, daemon=True)

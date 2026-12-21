@@ -14,6 +14,7 @@ import psutil
 import pynvml
 
 from backend_adapter import BackendAdapter, create_backend_adapter, profile_config
+from coding_context import CODING_CONTEXTS
 
 log = logging.getLogger("idlellm.governor")
 
@@ -55,6 +56,15 @@ class ResourceGovernor:
         self.state_reason: str = "startup"
         self.active_profile: str | None = None
         self.active_alias: str | None = None
+        coding = profile_config(cfg, "coding")
+        self.coding_context = next(
+            (key for key, preset in CODING_CONTEXTS.items()
+             if preset.tokens == coding["ctx_size"]
+             and preset.cache == coding["cache_type_k"] == coding["cache_type_v"]),
+            "custom",
+        )
+        self.active_coding_context: str | None = None
+        self._selection_version = 0
         self.last_metrics: SystemMetrics | None = None
 
         self._nvml_ok = False
@@ -250,6 +260,7 @@ class ResourceGovernor:
             self.effective_state = "paused"
             self.active_profile = None
             self.active_alias = None
+            self.active_coding_context = None
             if changed:
                 self._state_event.set()
             if self.backend.is_loaded():
@@ -265,9 +276,22 @@ class ResourceGovernor:
                 target_profile = fallback
         model_cfg = profile_config(self.cfg, target_profile)
 
-        if job_running and self.backend.is_loaded() and self.active_profile != target_profile:
+        context_changed = (
+            target_profile == self.active_profile == "coding"
+            and self.active_coding_context != self.coding_context
+        )
+        if job_running and self.backend.is_loaded() and (self.active_profile != target_profile or context_changed):
             self.state_reason = f"finishing current request before switching to {target_profile}"
             return False
+
+        if context_changed:
+            # Both adapters reuse a loaded profile by name. Release the old
+            # context before reusing the same alias with different KV settings.
+            self.effective_state = "paused"
+            self.state_reason = "releasing previous coding context"
+            await self.stop_backend()
+            if not queue_has_work or self.override != "coding":
+                return False
 
         # If queue is empty past grace period in auto mode, keep VRAM free
         if self.override == "auto" and not queue_has_work:
@@ -292,16 +316,17 @@ class ResourceGovernor:
 
     async def _load_while_allowed(self, profile: str, state: str) -> bool:
         """Monitor desktop and GPU pressure even during a long cold start."""
-        mode = self.override
+        version = self._selection_version
         self.effective_state = "paused"
         self.active_alias = self.active_profile = None
+        self.active_coding_context = None
         self.state_reason = f"loading {profile}"
         loading = asyncio.create_task(self.ensure_backend(profile))
         try:
             while True:
                 await asyncio.wait({loading}, timeout=1)
-                if mode != self.override:
-                    self.state_reason = "mode changed while loading"
+                if version != self._selection_version:
+                    self.state_reason = "mode or context changed while loading"
                     break
                 if loading.done() and not loading.result():
                     self.state_reason = f"failed to start {profile} backend"
@@ -329,26 +354,42 @@ class ResourceGovernor:
     def stop_backend_sync(self) -> None:
         self.active_profile = None
         self.active_alias = None
+        self.active_coding_context = None
         self.backend.unload_sync()
 
     async def stop_backend(self) -> None:
         self.active_profile = None
         self.active_alias = None
+        self.active_coding_context = None
         await self.backend.unload()
 
     async def ensure_backend(self, profile: str) -> bool:
+        context = self.coding_context if profile == "coding" else None
         ok = await self.backend.ensure_loaded(profile)
         if ok:
             info = self.backend.active_info()
             self.active_profile = info.profile or profile
             self.active_alias = info.alias or profile_config(self.cfg, profile)["alias"]
+            self.active_coding_context = context
         return ok
 
-    def set_override(self, mode: str) -> None:
+    def set_override(self, mode: str, coding_context: str | None = None) -> None:
         if mode not in ("auto", "coding", "paused", "low", "full"):
             raise ValueError(f"Invalid mode: {mode}")
-        if mode != self.override:
+        if coding_context is not None:
+            if mode != "coding" or not isinstance(coding_context, str) or coding_context not in CODING_CONTEXTS:
+                raise ValueError("Use coding with one of " + ", ".join(CODING_CONTEXTS))
+        if mode != self.override or (coding_context is not None and coding_context != self.coding_context):
+            self._selection_version += 1
             self._idle_ready_since = None
             self._queue_empty_since = None
+        if coding_context is not None:
+            preset = CODING_CONTEXTS[coding_context]
+            # The adapters and registry share this in-memory config. Leave YAML
+            # and the background profile unchanged.
+            self.cfg["models"]["idle"].setdefault("coding", {}).update(
+                ctx_size=preset.tokens, cache_type_k=preset.cache, cache_type_v=preset.cache,
+            )
+            self.coding_context = coding_context
         self.override = mode
         self._state_event.set()
