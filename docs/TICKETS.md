@@ -1,7 +1,7 @@
-# Implementation Tickets (`D:\local-ai`)
+# Implementation Tickets (`D:\idlellm`)
 
-Status: **Planning** (dependency-ordered; no code changes started)  
-Companion spec: [SPEC.md](file:///d:/local-ai/docs/SPEC.md)
+Status: **T1–T8 merged**. Remaining: the live GPU benchmark in T3 (see [BACKEND_COMPARISON.md](BACKEND_COMPARISON.md)).  
+Companion spec: [SPEC.md](SPEC.md)
 
 ## Dependency Order Overview
 
@@ -30,7 +30,7 @@ flowchart TD
     - Active alias silently overwriting requested model (`server.py:199-200`).
     - Restart recovery of `running` jobs back to `queued`.
 - **Acceptance tests:**
-  - All tests run isolated from `D:\local-ai\data\queue.db` and port `8080`/`8081`.
+  - All tests run isolated from `D:\idlellm\data\queue.db` and port `8080`/`8081`.
   - Baseline reproduction tests clearly document current vs. target behavior.
 
 ## T2 — Extract `BackendAdapter` Seam (`direct` Implementation)
@@ -63,7 +63,7 @@ flowchart TD
   - Enforce transactional uniqueness on `(client, idempotency_key)` when `idempotency_key` is non-null.
   - Protect `mark_completed`, `mark_failed`, `mark_cancelled` against overwriting terminal states.
 - **Acceptance tests:**
-  - Migration tested on a **copy** of existing `D:\local-ai\data\queue.db`; all existing rows load cleanly.
+  - Migration tested on a **copy** of existing `D:\idlellm\data\queue.db`; all existing rows load cleanly.
   - Same `(client, idempotency_key)` + same payload returns original `job_id` (no duplicate row).
   - Same `(client, idempotency_key)` + changed payload returns `409 Conflict`.
   - Submitting without `idempotency_key` still creates a new job.
@@ -115,7 +115,7 @@ flowchart TD
 ## T8 — Minimal Zero-Dependency Python Client & WSL Verification
 - **Depends on:** T7
 - **Scope:**
-  - Create installable stdlib-only package at `D:\local-ai\clients\python\` (`pyproject.toml`, no recipe dependencies).
+  - Create installable stdlib-only package at `D:\idlellm\clients\python\` (`pyproject.toml`, no recipe dependencies).
   - Implement `submit`, `get_job`, `cancel_job`, `cancel_group`, `capabilities`, and `wait_for_job` (backoff polling; transient poll errors never resubmit).
   - Verify connectivity from WSL to Windows `127.0.0.1:8080` and confirm `8081` remains unreachable from WSL/external callers.
   - Document client API, errors, compatibility, and cancellation behavior in `clients/python/README.md`.

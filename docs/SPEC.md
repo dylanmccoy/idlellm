@@ -1,8 +1,8 @@
-# Local AI Service Spec (`D:\local-ai`)
+# idlellm Service Spec (`D:\idlellm`)
 
-Status: **Planning** (no implementation started)  
+Status: **Implemented** (T1–T8 merged; live `direct` vs. `router` GPU benchmark pending)  
 Date: 18 December 2026  
-Scope: Shared Windows desktop inference service (`D:\local-ai`). Recipe-app responsibilities are separated at the end.
+Scope: Shared Windows desktop inference service (`D:\idlellm`). Recipe-app responsibilities are separated at the end.
 
 ## 1. Goals & Non-Goals
 
@@ -16,7 +16,7 @@ Scope: Shared Windows desktop inference service (`D:\local-ai`). Recipe-app resp
   - Multi-model concurrent residency (`--models-max > 1`).
   - Dedicated `/v1/classify` endpoint (use constrained generation over existing endpoints).
   - Multi-user authentication/RBAC (client labels are metadata, not auth).
-  - Recipe-specific logic or dependencies inside `D:\local-ai`.
+  - Recipe-specific logic or dependencies inside `D:\idlellm`.
   - Evaluating `llama-swap`, `Ollama`, `LocalAI`, or `LiteLLM` unless the `direct` vs. `router` trial exposes a concrete gap.
 
 ## 2. Original baseline before implementation
@@ -120,7 +120,7 @@ Includes: `id`, `client`, `task`, `group_id`, `idempotency_key`, `priority`, `st
 
 ### 4.3 Minimal Python Client (`clients/python/`)
 - Zero external runtime dependencies (Python stdlib `urllib`/`json`/`time` only).
-- `pyproject.toml` installable via `pip install -e D:\local-ai\clients\python`.
+- `pyproject.toml` installable via `pip install -e D:\idlellm\clients\python`.
 - No recipe-specific dependencies.
 - Methods: `submit()`, `get_job()`, `cancel_job()`, `cancel_group()`, `capabilities()`, `wait_for_job()` (polling with backoff, transient poll failures never resubmit).
 - Returns/exposes `job_id` immediately on submit.
@@ -166,6 +166,6 @@ Run using a **separate test DB, test ports, and fake backend first**; leave prod
 
 ## 9. Remaining Open Items (Verify During Implementation/Experiment)
 
-- Confirm WSL networking mode on this Windows machine (mirrored `127.0.0.1` vs. host IP).
+- WSL networking mode: confirmed mirrored on 23 December 2026; `127.0.0.1:8080` is reachable from WSL. Still open: whether backend port `8081` is also reachable while a model is loaded (see `clients/python/README.md`).
 - Confirm `llama-server` build `13435` router flags, unload wait-for-exit semantics, and Windows process priority behavior in the smoke test.
-- Decide exact retention/pruning window for completed jobs and idempotency keys once real volume is known (initial default: retain indefinitely).
+- Decide exact retention/pruning window for completed jobs and idempotency keys (current default: retain indefinitely). On 23 December 2026, 380 jobs took about 246 MB, nearly all of it stored request payloads.
