@@ -84,10 +84,11 @@ Scope: Shared Windows desktop inference service (`D:\idlellm`). Recipe-app respo
 - `exact` requests never fall back to another model and return an actionable error for unknown/removed models.
 - Jobs waiting on a temporarily unavailable profile stay queued while other eligible jobs can proceed (recheck eligibility before every dispatch).
 - Client requests never override gaming, desktop pause, manual pause, or resource limits.
-- **Provenance**: Record resolved model alias/revision, artifact fingerprint (cached outside the request path, e.g., size + mtime + SHA-256 cached in DB/manifest), runtime build string, relevant sampling/execution settings, timings, and token counts when available.
+- **Provenance**: Record resolved model alias/revision, artifact fingerprint (cached outside the request path, e.g., size + mtime + SHA-256 cached in DB/manifest), runtime build string, relevant sampling/execution settings, timings, and token counts when available. `model_profile` is the profile that ran the job (`idle`, `coding` or `low`), and `image_input` says whether that profile was launched with a vision projector. Both are null if the profile is unknown. Jobs completed before `image_input` was added lack it, and their `model_profile` says `idle` even when Coding ran them.
 
 ### 3.6 Capabilities & Classification
 - Add `GET /capabilities` reporting configured models/profiles even while unloaded: alias, revision, artifact fingerprint (if cached), `ctx_size`, supported operations (`structured_generation`, `classification_via_constrained_generation`), native decision inference availability (`false` unless configured), and current `backend_mode`.
+- Each model lists `image_input_profiles`, the profiles that can read images. It is derived from the launch settings and requires the `--mmproj` file to exist. Muse reads images only in `coding`, so its list is `["coding"]`. The profile can change before a queued job runs, so clients must check `provenance.image_input` on the finished job before trusting an answer about an image.
 - Keep classification implemented via constrained generation (JSON schema / grammar) on existing `/queue/submit` and `/v1/chat/completions` endpoints.
 
 ### 3.7 Connectivity & Admin Isolation (Agreed: Single Port + Optional Token)

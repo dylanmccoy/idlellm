@@ -50,6 +50,14 @@ def launch_extra_args(m_cfg: dict[str, Any]) -> list[str]:
     return [*args, "--spec-draft-model", draft["path"], *(str(a) for a in draft.get("extra_args") or [])]
 
 
+def reads_images(m_cfg: dict[str, Any]) -> bool:
+    """Return True if these launch settings load a vision projector that is on disk."""
+    args = [str(a) for a in m_cfg.get("extra_args") or []]
+    if "--no-mmproj" in args or "--no-mmproj-auto" in args:
+        return False
+    return any(flag in ("--mmproj", "-mm") and os.path.exists(path) for flag, path in zip(args, args[1:]))
+
+
 @dataclass(frozen=True)
 class ActiveBackendInfo:
     """Snapshot of the currently loaded backend state."""

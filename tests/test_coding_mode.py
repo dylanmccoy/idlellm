@@ -12,7 +12,8 @@ import yaml
 
 import cli
 from backend_adapter import (
-    DirectBackendAdapter, RouterBackendAdapter, launch_extra_args, profile_config, render_router_preset_ini,
+    DirectBackendAdapter, RouterBackendAdapter, launch_extra_args, profile_config, reads_images,
+    render_router_preset_ini,
 )
 from governor import ResourceGovernor
 from server import LocalAIProxy
@@ -292,6 +293,61 @@ class CodingModeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(ini.count("[muse-glimmer-1.5]"), 1)
                 self.assertIn("ctx-size = " + size, ini)
             await router.unload()
+
+    def test_reads_images_needs_a_projector_on_disk(self):
+        projector = Path(self.cfg["server"]["db_path"]).with_name("mmproj.gguf")
+        args = ["--mmproj", str(projector), "--no-mmproj-offload"]
+        self.assertFalse(reads_images({"extra_args": args}))
+        projector.write_bytes(b"GGUF-MMPROJ-FAKE")
+        self.assertTrue(reads_images({"extra_args": args}))
+        self.assertTrue(reads_images({"extra_args": ["-mm", str(projector)]}))
+        self.assertFalse(reads_images({"extra_args": [*args, "--no-mmproj"]}))
+        self.assertFalse(reads_images({"extra_args": ["--mmproj"]}))
+        self.assertFalse(reads_images({}))
+
+    def test_shipped_config_reads_images_only_in_coding(self):
+        cfg = yaml.safe_load((Path(__file__).parents[1] / "config.yaml").read_text(encoding="utf-8"))
+        with patch("backend_adapter.os.path.exists", return_value=True):
+            found = {p: reads_images(profile_config(cfg, p)) for p in ("idle", "coding", "low")}
+        self.assertEqual(found, {"idle": False, "coding": True, "low": False})
+
+    async def test_jobs_record_which_profile_ran_and_whether_it_reads_images(self):
+        projector = Path(self.cfg["server"]["db_path"]).with_name("mmproj.gguf")
+        projector.write_bytes(b"GGUF-MMPROJ-FAKE")
+        self.cfg["models"]["idle"]["coding"]["extra_args"] = ["--mmproj", str(projector)]
+        proxy = LocalAIProxy(self.cfg)
+        proxy.governor.backend = self.adapter
+        proxy.governor.sample_metrics = lambda: self.metrics
+
+        async def forget_profile(_request):
+            # A pause clears the profile while a reply can still be on its way.
+            proxy.governor.active_profile = None
+
+        self.backend.on_request_started = forget_profile
+        async with run_proxy_server(proxy) as url, aiohttp.ClientSession() as client:
+            async with client.get(url + "/capabilities") as response:
+                models = (await response.json())["models"]
+            self.assertEqual({m["alias"]: m["image_input_profiles"] for m in models},
+                             {"muse-glimmer-1.5": ["coding"], "qwen3-4b": []})
+            for mode, profile, image_input in (("full", "idle", False), ("coding", "coding", True)):
+                for stream in (False, True):
+                    with self.subTest(mode=mode, stream=stream):
+                        proxy.governor.set_override(mode)
+                        payload = {"model": "muse-glimmer-1.5", "messages": [], "stream": stream}
+                        if stream:
+                            async with client.post(url + "/v1/chat/completions", json=payload) as response:
+                                job_id = response.headers["X-Queue-Job-Id"]
+                                await asyncio.wait_for(response.read(), timeout=5)
+                        else:
+                            async with client.post(url + "/queue/submit", json={"payload": payload}) as response:
+                                job_id = (await response.json())["job_id"]
+                        async with asyncio.timeout(5):
+                            while proxy.db.get_job(job_id).status != "completed":
+                                await asyncio.sleep(0.02)
+                        provenance = proxy.db.get_job(job_id).provenance
+                        self.assertEqual(provenance["model_alias"], "muse-glimmer-1.5")
+                        self.assertEqual(provenance["model_profile"], profile)
+                        self.assertIs(provenance["image_input"], image_input)
 
     async def test_cli_prioritizes_live_chat_over_background_and_ignores_cpu_only_work(self):
         self.cfg["governor"]["coding_unload_grace_seconds"] = 0

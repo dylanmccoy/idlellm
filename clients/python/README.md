@@ -36,7 +36,7 @@ print(job["status"], job["provenance"], job["result"])
 
 ## API
 
-- `capabilities() -> dict`: Calls `GET /capabilities` (available while unloaded).
+- `capabilities() -> dict`: Calls `GET /capabilities` (available while unloaded). Each model's `image_input_profiles` lists the profiles that can read images. Check `job["provenance"]["image_input"]` on the finished job to see whether the profile that ran it could.
 - `submit(payload, *, priority=0, client=None, task=None, group_id=None, idempotency_key=None, model_policy=None) -> dict`: Calls `POST /queue/submit`. Same `(client, idempotency_key)` and canonical payload returns the existing `job_id` (`deduplicated: True`). Changed payload raises `IdempotencyConflictError` (HTTP `409`).
 - `get_job(job_id) -> dict`: Calls `GET /queue/jobs/{job_id}`.
 - `cancel_job(job_id) -> dict`: Calls `DELETE /queue/jobs/{job_id}` (best-effort immediate cancel for `queued` and `running` jobs; idempotent on already-terminal jobs).
