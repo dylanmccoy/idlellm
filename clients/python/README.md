@@ -52,11 +52,8 @@ print(job["status"], job["provenance"], job["result"])
 - `UnauthorizedError`: HTTP `401` when `server.admin_token_file` is configured and token is missing/invalid.
 - `PollTimeoutError`: `wait_for_job` exceeded caller `timeout`.
 
-## WSL Connectivity Verification (2026-12-18)
+## WSL Connectivity (checked 2026-12-23)
 
-- Windows host: `127.0.0.1:8080` was `Listen` (left untouched); `127.0.0.1:8081` was not listening.
-- WSL distros: `Ubuntu` (Running, WSL2), `docker-desktop` (Stopped, default, WSL2).
-- Probe from `wsl -d Ubuntu`:
-  - `http://127.0.0.1:8080/health` -> `ConnectionRefusedError: [Errno 111] Connection refused`.
-  - `http://127.0.0.1:8081/health` -> `ConnectionRefusedError: [Errno 111] Connection refused` (private, as required).
-- **Finding:** WSL2 is currently in NAT mode (not mirrored localhost). To reach `127.0.0.1:8080` from WSL2 without exposing `8080` beyond loopback, enable `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig` and run `wsl --shutdown`. Keep backend port `8081` bound strictly to `127.0.0.1`.
+- WSL2 (`Ubuntu`) runs with `networkingMode=mirrored`, and `http://127.0.0.1:8080/health` returns `200` from inside it.
+- In WSL's default NAT mode the same request is refused. To enable mirrored mode, set `networkingMode=mirrored` under `[wsl2]` in `%USERPROFILE%\.wslconfig` and run `wsl --shutdown`.
+- Mirrored mode shares the Windows loopback interface, so backend port `8081` is probably reachable from WSL too while a model is loaded. This has not been tested. Always use `8080`: calls to `8081` bypass the queue. Keep `8081` bound strictly to `127.0.0.1`.

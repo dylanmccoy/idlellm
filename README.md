@@ -68,4 +68,4 @@ D:\idlellm\.venv\Scripts\python.exe D:\idlellm\cli.py queue
 * **OpenAI-compatible:** `POST http://127.0.0.1:8080/v1/chat/completions` (holds connection open while paused/queued; supports `tools` and `stream: true/false`)
 * **Async Queue Submit:** `POST http://127.0.0.1:8080/queue/submit` (returns `202` with `job_id` immediately)
 * **Async Job Status/Result:** `GET http://127.0.0.1:8080/queue/jobs/<job_id>`
-* **Cancel Queued Job:** `DELETE http://127.0.0.1:8080/queue/jobs/<job_id>`
+* **Cancel Queued or Running Job:** `DELETE http://127.0.0.1:8080/queue/jobs/<job_id>`
