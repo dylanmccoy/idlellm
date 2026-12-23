@@ -57,6 +57,37 @@ class QueueMigrationAndIdempotencyTests(unittest.IsolatedAsyncioTestCase):
         finally:
             db.close()
 
+    def test_list_jobs_reads_only_the_listed_summaries(self) -> None:
+        """The dashboard polls this list, so it must not scan or parse whole jobs."""
+        db = QueueDB(os.path.join(self.tmp.name, "list.db"))
+        try:
+            ids = [db.enqueue("/v1/chat/completions", {"model": "auto", "n": n}).id for n in range(6)]
+            for age, job_id in enumerate(ids):
+                db._conn.execute(
+                    "UPDATE jobs SET created_at = ?, status = ?, payload_json = 'unread' WHERE id = ?",
+                    (age, "completed" if age % 2 else "failed", job_id),
+                )
+            db._conn.commit()
+            statements: list[str] = []
+            db._conn.set_trace_callback(statements.append)
+            newest = db.list_jobs(limit=3)
+            failed = db.list_jobs(limit=2, status="failed")
+            db._conn.set_trace_callback(None)
+
+            self.assertEqual([job["id"] for job in newest], [ids[5], ids[4], ids[3]])
+            self.assertEqual([job["id"] for job in failed], [ids[4], ids[2]])
+            self.assertEqual(set(newest[0]), {
+                "id", "created_at", "updated_at", "status", "priority", "model_requested", "endpoint",
+                "attempts", "error", "client", "task", "group_id", "wait_reason", "error_code"})
+            for statement in statements:
+                plan = [row[3] for row in db._conn.execute("EXPLAIN QUERY PLAN " + statement)]
+                reads = [step for step in plan if step.startswith(("SCAN", "SEARCH"))]
+                self.assertEqual(len(reads), 2, plan)
+                self.assertTrue(any("COVERING INDEX" in step for step in reads), plan)
+                self.assertTrue(any("INTEGER PRIMARY KEY" in step for step in reads), plan)
+        finally:
+            db.close()
+
     def test_idempotency_and_conflict_and_legacy_no_key(self) -> None:
         db = QueueDB(os.path.join(self.tmp.name, "idem.db"))
         try:
