@@ -132,7 +132,10 @@ async function setMode(mode) {
   await fetch('/control/mode', {method:'POST', headers: adminHeaders({'Content-Type':'application/json'}), body: JSON.stringify({override: mode})});
   refresh();
 }
+let refreshing = false;
 async function refresh() {
+  if (refreshing) return;  // A slow answer must not pile up requests.
+  refreshing = true;
   try {
     const [sResp, jResp] = await Promise.all([fetch('/control/status', {headers: adminHeaders()}), fetch('/queue/jobs?limit=15')]);
     if (sResp.status === 401) {
@@ -154,7 +157,10 @@ async function refresh() {
     document.querySelectorAll('#modeBtns button').forEach(b => b.classList.toggle('active', b.dataset.mode === s.override));
     const tbody = document.getElementById('jobs');
     tbody.innerHTML = j.jobs.map(x => `<tr><td>${x.id.slice(0,8)}</td><td>${x.status}</td><td>${x.model_requested}</td><td>${x.attempts}</td><td>${x.error || ''}</td></tr>`).join('');
-  } catch (e) {}
+  } catch (e) {
+  } finally {
+    refreshing = false;
+  }
 }
 refresh();
 setInterval(refresh, 2000);

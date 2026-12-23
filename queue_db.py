@@ -34,6 +34,12 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("provenance_json", "TEXT"),
 )
 
+# What a job list shows. Never the payload or the result.
+_SUMMARY_COLUMNS = (
+    "id", "created_at", "updated_at", "status", "priority", "model_requested", "endpoint",
+    "attempts", "error", "client", "task", "group_id", "wait_reason", "error_code",
+)
+
 
 class IdempotencyConflictError(Exception):
     """Raised when an idempotency key is reused with a different request payload."""
@@ -686,19 +692,22 @@ class QueueDB:
             return self._row_to_job(row) if row else None
 
     def list_jobs(self, limit: int = 50, status: str | None = None) -> list[dict[str, Any]]:
-        """List recent jobs as summary dictionaries."""
+        """List recent jobs as summary dictionaries.
+
+        The inner query is answered from `idx_jobs_status_prio` alone, so only the listed jobs are
+        read. Prompts and results can be megabytes each, and the dashboard asks every few seconds.
+        """
+        where, values = ("WHERE status = ?", (status,)) if status else ("", ())
         with self._lock:
-            if status:
-                rows = self._conn.execute(
-                    "SELECT * FROM jobs WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-                    (status, limit),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM jobs ORDER BY created_at DESC LIMIT ?",
-                    (limit,),
-                ).fetchall()
-        return [self._job_summary(self._row_to_job(r)) for r in rows]
+            rows = self._conn.execute(
+                f"""
+                SELECT {", ".join(_SUMMARY_COLUMNS)} FROM jobs
+                WHERE rowid IN (SELECT rowid FROM jobs {where} ORDER BY created_at DESC LIMIT ?)
+                ORDER BY created_at DESC
+                """,
+                (*values, limit),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def stats(self) -> dict[str, int]:
         """Return counts per status."""
@@ -746,22 +755,3 @@ class QueueDB:
             cancel_requested=bool(row["cancel_requested"]),
             provenance=json.loads(row["provenance_json"]) if row["provenance_json"] else None,
         )
-
-    @staticmethod
-    def _job_summary(job: QueueJob) -> dict[str, Any]:
-        return {
-            "id": job.id,
-            "created_at": job.created_at,
-            "updated_at": job.updated_at,
-            "status": job.status,
-            "priority": job.priority,
-            "model_requested": job.model_requested,
-            "endpoint": job.endpoint,
-            "attempts": job.attempts,
-            "error": job.error,
-            "client": job.client,
-            "task": job.task,
-            "group_id": job.group_id,
-            "wait_reason": job.wait_reason,
-            "error_code": job.error_code,
-        }
