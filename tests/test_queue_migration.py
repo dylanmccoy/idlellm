@@ -36,6 +36,13 @@ class QueueMigrationAndIdempotencyTests(unittest.IsolatedAsyncioTestCase):
 
         src_conn = sqlite3.connect(f"file:{copy_path}?mode=ro", uri=True)
         before_count = src_conn.execute("SELECT COUNT(*) FROM jobs").fetchone()[0]
+        # Older databases predate these; the migration backfills them.
+        clients: dict[str, str] = {}
+        if any(r[1] == "client" for r in src_conn.execute("PRAGMA table_info(jobs)")):
+            clients = dict(src_conn.execute("SELECT id, client FROM jobs"))
+        attempts: dict[str, int] = {}
+        if src_conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'job_attempts'").fetchone():
+            attempts = dict(src_conn.execute("SELECT job_id, COUNT(*) FROM job_attempts GROUP BY job_id"))
         src_conn.close()
 
         db = QueueDB(copy_path)
@@ -45,10 +52,8 @@ class QueueMigrationAndIdempotencyTests(unittest.IsolatedAsyncioTestCase):
             for summary in after_jobs:
                 job = db.get_job(summary["id"])
                 self.assertIsNotNone(job)
-                self.assertEqual(job.client, "legacy")  # type: ignore[union-attr]
-            # Verify job_attempts table exists and is usable
-            if after_jobs:
-                self.assertEqual(db.get_attempts(after_jobs[0]["id"]), [])
+                self.assertEqual(job.client, clients.get(job.id, "legacy"))  # type: ignore[union-attr]
+                self.assertEqual(len(db.get_attempts(summary["id"])), attempts.get(summary["id"], 0))
         finally:
             db.close()
 
