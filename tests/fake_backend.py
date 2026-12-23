@@ -32,6 +32,8 @@ class FakeBackendConfig:
     stream_chunks: list[str] = field(default_factory=lambda: ["hello", " ", "world"])
     stream_chunk_delay: float = 0.01
     stream_drop_after_chunks: int | None = None
+    stream_stall_after_chunks: int | None = None
+    stream_final_timings: dict[str, Any] | None = None
     completion_text: str = "ok"
     completion_usage: dict[str, int] = field(
         default_factory=lambda: {"prompt_tokens": 5, "completion_tokens": 2, "total_tokens": 7}
@@ -170,6 +172,8 @@ class FakeLlamaBackend:
                             transport.abort()
                         rec.aborted = True
                         raise ConnectionResetError("fake backend dropped stream mid-flight")
+                    if cfg.stream_stall_after_chunks is not None and idx >= cfg.stream_stall_after_chunks:
+                        await asyncio.sleep(2.0)
                     if cfg.stream_chunk_delay > 0:
                         await asyncio.sleep(cfg.stream_chunk_delay)
                     event = {
@@ -179,6 +183,14 @@ class FakeLlamaBackend:
                         "choices": [{"index": 0, "delta": {"content": chunk_text}, "finish_reason": None}],
                     }
                     await resp.write(f"data: {json.dumps(event)}\n\n".encode("utf-8"))
+                if cfg.stream_final_timings is not None:
+                    # llama-server attaches timings to its last chunk even without include_usage.
+                    final = {
+                        "object": "chat.completion.chunk",
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "timings": cfg.stream_final_timings,
+                    }
+                    await resp.write(f"data: {json.dumps(final)}\n\n".encode("utf-8"))
                 await resp.write(b"data: [DONE]\n\n")
                 await resp.write_eof()
                 return resp

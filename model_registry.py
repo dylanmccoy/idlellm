@@ -7,12 +7,13 @@ import json
 import logging
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 from typing import Any
 
 log = logging.getLogger("idlellm.models")
 
-_DEFAULT_RUNTIME_BUILD = "llama.cpp-build-13435"
+_UNKNOWN_RUNTIME_BUILD = "llama.cpp-build-unknown"
 
 
 class ModelPolicyError(Exception):
@@ -40,10 +41,23 @@ def _detect_runtime_build(cfg: dict[str, Any]) -> str:
     if explicit:
         return str(explicit)
     llama_path = str(cfg.get("server", {}).get("llama_server_path", ""))
-    m = re.search(r"b?(\d{4,6})", os.path.basename(llama_path))
-    if m:
-        return f"llama.cpp-{m.group(1)}"
-    return _DEFAULT_RUNTIME_BUILD
+    m = None
+    if os.path.isfile(llama_path):
+        try:
+            proc = subprocess.run(
+                [llama_path, "--version"],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=15,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            m = re.search(r"\bbuild (\d+)", proc.stderr + proc.stdout)
+        except (OSError, subprocess.SubprocessError) as exc:
+            log.warning("Could not read llama-server version: %s", exc)
+    # Release folders are named like "llama-b13581".
+    m = m or re.search(r"(?<![A-Za-z0-9])b(\d{4,6})(?!\d)", llama_path)
+    return f"llama.cpp-build-{m.group(1)}" if m else _UNKNOWN_RUNTIME_BUILD
 
 
 def _compute_file_sha256(path: str) -> str:

@@ -60,7 +60,7 @@ Scope: Shared Windows desktop inference service (`D:\local-ai`). Recipe-app resp
 - **Completion race**: First terminal write committed to SQLite wins.
 
 ### 3.4 Synchronous & Streaming Compatibility
-- **Queue wait vs. execution timeout**: Separate `queue_wait_timeout_seconds` (hours allowed for async jobs) from `execution_timeout_seconds`.
+- **Queue wait vs. execution timeout**: Separate `queue_wait_timeout_seconds` (hours allowed for async jobs) from `execution_timeout_seconds`. For streams, `execution_timeout_seconds` limits how long the backend may go without sending data, not total generation time, and the queue limit stops applying once the stream is running.
 - **Sync waiters (`/v1/chat/completions`, `stream: false`)**: Wake **only** on a terminal state (`completed`, `failed`, `cancelled`) or the caller's own timeout — never on intermediate requeue after preemption.
 - **Streaming (`/v1/chat/completions`, `stream: true`)**: If interrupted after chunks have been emitted, send a clear terminal SSE error event (`error.code = "stream_interrupted_preempted"`) and do **not** silently retry in a way that duplicates emitted text.
 
