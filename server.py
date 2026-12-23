@@ -365,6 +365,8 @@ class LocalAIProxy:
         url = f"http://{srv_cfg['backend_host']}:{srv_cfg['backend_port']}{job.endpoint}"
         payload = dict(job.payload)
         target_model = job.resolved_model or self.governor.active_alias
+        # Read now: a pause or mode change can clear it before the reply is recorded.
+        active_profile = self.governor.active_profile
         if target_model:
             payload["model"] = target_model
 
@@ -387,9 +389,11 @@ class LocalAIProxy:
 
         stream_entry = self._stream_waiters.get(job.id)
         if stream_entry is not None:
-            await self._execute_stream_attempt(job, attempt_id, url, payload, exec_timeout, stream_entry, t0)
+            await self._execute_stream_attempt(
+                job, attempt_id, url, payload, exec_timeout, stream_entry, t0, active_profile
+            )
             return
-        await self._execute_non_stream_attempt(job, attempt_id, url, payload, exec_timeout, t0)
+        await self._execute_non_stream_attempt(job, attempt_id, url, payload, exec_timeout, t0, active_profile)
 
     async def _execute_stream_attempt(
         self,
@@ -400,6 +404,7 @@ class LocalAIProxy:
         exec_timeout: float,
         stream_entry: tuple[asyncio.Future[None], web.StreamResponse],
         started_monotonic: float,
+        active_profile: str | None,
     ) -> None:
         done_future, resp = stream_entry
         payload["stream"] = True
@@ -438,6 +443,7 @@ class LocalAIProxy:
                     prov = self.model_registry.build_provenance(
                         model_alias=payload.get("model"),
                         model_revision=job.model_revision,
+                        active_profile=active_profile,
                         payload=payload,
                         backend_mode=self.governor.backend.mode,
                         duration_ms=(time.monotonic() - started_monotonic) * 1000.0,
@@ -525,6 +531,7 @@ class LocalAIProxy:
         payload: dict[str, Any],
         exec_timeout: float,
         started_monotonic: float,
+        active_profile: str | None,
     ) -> None:
         payload["stream"] = False
         try:
@@ -540,6 +547,7 @@ class LocalAIProxy:
                         prov = self.model_registry.build_provenance(
                             model_alias=payload.get("model"),
                             model_revision=job.model_revision,
+                            active_profile=active_profile,
                             payload=payload,
                             backend_mode=self.governor.backend.mode,
                             duration_ms=(time.monotonic() - started_monotonic) * 1000.0,

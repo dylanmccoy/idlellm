@@ -22,7 +22,7 @@ Auto and Coding pause for a blocklisted app immediately, or after two consecutiv
 
 Choose **Coding** and set your OpenAI Chat Completions client's base URL to `http://127.0.0.1:8080/v1` and model to `muse-glimmer-1.5`. Use `/v1/chat/completions` with optional streaming and tools. Coding prioritizes live chat over pending `/queue/submit` jobs. Running requests can finish before the profile changes. Priority and FIFO still apply within each group. Return to **Auto** for background work.
 
-Both profiles use the same text GGUF, alias and revision. Only one model runs at a time. Changing context requires a reload. Coding also loads the vision projector on the CPU for image input.
+Both profiles use the same text GGUF, alias and revision. Only one model runs at a time. Changing context requires a reload. Coding also loads the vision projector on the CPU for image input. Auto cannot read images. `GET /capabilities` lists the profiles that can (`image_input_profiles`), and each completed job records whether the one that ran it could (`provenance.image_input`).
 
 Both profiles use the DFlash draft model for speculative decoding (`models.idle.draft` in `config.yaml`). It takes about 1.9 GiB of extra VRAM. Contexts above `max_ctx_size` (128K) run without it, because the pair would leave too little VRAM for a typical desktop. If the draft file is missing, the model runs without it and logs a warning. On an RTX 3090 at 128K Q8 it raised generation from about 37 to 60–105 tokens/s on short prompts and from 30 to 73–89 at a 51K-token context. Remove the `draft` block and restart to turn it off.
 

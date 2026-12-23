@@ -11,6 +11,8 @@ import subprocess
 from dataclasses import dataclass
 from typing import Any
 
+from backend_adapter import profile_config, reads_images
+
 log = logging.getLogger("idlellm.models")
 
 _UNKNOWN_RUNTIME_BUILD = "llama.cpp-build-unknown"
@@ -314,12 +316,17 @@ class ModelRegistry:
         *,
         model_alias: str | None,
         model_revision: str | None,
+        active_profile: str | None,
         payload: dict[str, Any],
         backend_mode: str,
         duration_ms: float,
         response_data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
-        """Build structured provenance metadata for a completed job/attempt."""
+        """Build structured provenance metadata for a completed job/attempt.
+
+        `active_profile` is the profile that was loaded when the attempt started. The
+        alias cannot stand in for it, because `idle` and `coding` share one.
+        """
         profile, m_cfg = self.find_profile_by_alias(model_alias) if model_alias else (None, None)
         fp = None
         if m_cfg and m_cfg.get("path"):
@@ -333,7 +340,8 @@ class ModelRegistry:
         timings = response_data.get("timings") if isinstance(response_data, dict) else None
         return {
             "model_alias": model_alias,
-            "model_profile": profile,
+            "model_profile": active_profile,
+            "image_input": reads_images(profile_config(self.cfg, active_profile)) if active_profile else None,
             "model_revision": model_revision
             or (self.model_revision_for(profile, m_cfg, compute_fp=False) if profile and m_cfg else None),
             "artifact_fingerprint": fp,
@@ -344,6 +352,11 @@ class ModelRegistry:
             "token_counts": usage,
             "timings": timings,
         }
+
+    def _image_input_profiles(self, profile: str) -> list[str]:
+        """List the profiles that read images. `coding` runs the `idle` model with other settings."""
+        profiles = ("idle", "coding") if profile == "idle" else (profile,)
+        return [p for p in profiles if reads_images(profile_config(self.cfg, p))]
 
     def capabilities_payload(self, *, backend_mode: str) -> dict[str, Any]:
         """Return capability description for all configured models even while unloaded."""
@@ -362,6 +375,7 @@ class ModelRegistry:
                     "ctx_size": m_cfg.get("ctx_size"),
                     "coding_ctx_size": m_cfg.get("coding", {}).get("ctx_size", m_cfg.get("ctx_size"))
                     if profile == "idle" else None,
+                    "image_input_profiles": self._image_input_profiles(profile),
                     "process_priority": m_cfg.get("process_priority", "normal"),
                     "supported_operations": [
                         "structured_generation",
