@@ -26,6 +26,51 @@ from queue_db import IdempotencyConflictError, QueueDB, QueueJob
 
 log = logging.getLogger("idlellm.server")
 
+
+class StreamStatsTap:
+    """Collect llama-server's final timings/usage from SSE bytes relayed to a client."""
+
+    def __init__(self) -> None:
+        self._partial = b""
+        self._usage: dict[str, Any] | None = None
+        self._timings: dict[str, Any] | None = None
+
+    def feed(self, chunk: bytes) -> None:
+        *lines, self._partial = (self._partial + chunk).split(b"\n")
+        for line in lines:
+            # Cheap pre-filter: only the last events normally carry stats.
+            if not line.startswith(b"data:") or (b'"timings"' not in line and b'"usage"' not in line):
+                continue
+            try:
+                event = json.loads(line[len(b"data:"):])
+            except ValueError:
+                continue
+            if isinstance(event, dict):
+                if isinstance(event.get("usage"), dict):
+                    self._usage = event["usage"]
+                if isinstance(event.get("timings"), dict):
+                    self._timings = event["timings"]
+
+    def response_data(self) -> dict[str, Any]:
+        """Return stats shaped like a non-streaming response body.
+
+        llama-server only streams `usage` when the client sets include_usage, but always
+        sends timings, so derive the counts rather than alter the client's request.
+        """
+        usage = self._usage
+        t = self._timings or {}
+        if usage is None and "prompt_n" in t and "predicted_n" in t:
+            cached = t.get("cache_n", 0)
+            prompt = cached + t["prompt_n"]
+            usage = {
+                "prompt_tokens": prompt,
+                "completion_tokens": t["predicted_n"],
+                "total_tokens": prompt + t["predicted_n"],
+                "prompt_tokens_details": {"cached_tokens": cached},
+            }
+        return {"usage": usage, "timings": self._timings}
+
+
 DASHBOARD_HTML = """<!doctype html>
 <html lang="en">
 <head>
@@ -353,12 +398,14 @@ class LocalAIProxy:
         done_future, resp = stream_entry
         payload["stream"] = True
         bytes_emitted = False
+        stats = StreamStatsTap()
         try:
             async with aiohttp.ClientSession() as session:
                 async with session.post(
                     url,
                     json=payload,
-                    timeout=aiohttp.ClientTimeout(total=exec_timeout),
+                    # Bound silence, not length: a stream still producing output is healthy.
+                    timeout=aiohttp.ClientTimeout(total=None, sock_read=exec_timeout),
                 ) as backend_resp:
                     if backend_resp.status != 200:
                         err_text = await backend_resp.text()
@@ -379,6 +426,7 @@ class LocalAIProxy:
                         return
                     async for chunk in backend_resp.content.iter_any():
                         bytes_emitted = True
+                        stats.feed(chunk)
                         await resp.write(chunk)
                     await resp.write_eof()
                     prov = self.model_registry.build_provenance(
@@ -387,9 +435,15 @@ class LocalAIProxy:
                         payload=payload,
                         backend_mode=self.governor.backend.mode,
                         duration_ms=(time.monotonic() - started_monotonic) * 1000.0,
+                        response_data=stats.response_data(),
                     )
                     completed = self.db.mark_completed(job.id, {"streamed": True}, provenance=prov)
-                    self.db.record_attempt_end(attempt_id, "completed" if completed else "cancelled")
+                    self.db.record_attempt_end(
+                        attempt_id,
+                        "completed" if completed else "cancelled",
+                        timings=prov.get("timings"),
+                        token_counts=prov.get("token_counts"),
+                    )
                     if not done_future.done():
                         done_future.set_result(None)
                     return
@@ -442,14 +496,17 @@ class LocalAIProxy:
                 return
 
             code = "stream_interrupted" if bytes_emitted else "backend_error"
+            message = str(exc) or type(exc).__name__
+            if isinstance(exc, asyncio.TimeoutError):
+                message = f"backend sent no data for {exec_timeout:g}s"
             if bytes_emitted:
-                await self._emit_stream_error(resp, code, str(exc))
-            failed = self.db.mark_failed(job.id, str(exc), error_code=code, error_retryable=False)
+                await self._emit_stream_error(resp, code, message)
+            failed = self.db.mark_failed(job.id, message, error_code=code, error_retryable=False)
             self.db.record_attempt_end(
                 attempt_id,
                 "failed" if failed else "cancelled",
                 error_code=code if failed else "cancelled",
-                error_message=str(exc),
+                error_message=message,
             )
             if not done_future.done():
                 done_future.set_exception(exc)
@@ -525,17 +582,20 @@ class LocalAIProxy:
                     self.db.record_attempt_end(attempt_id, "cancelled", error_code="cancelled")
                 return
 
-            self.db.record_attempt_end(attempt_id, "failed", error_code="backend_error", error_message=str(exc))
+            message = str(exc) or type(exc).__name__
+            if isinstance(exc, asyncio.TimeoutError):
+                message = f"execution timed out after {exec_timeout:g}s"
+            self.db.record_attempt_end(attempt_id, "failed", error_code="backend_error", error_message=message)
             failure_count = self.db.count_failure_attempts(job.id)
             max_retries = self.cfg["queue"].get("max_retries", 1)
             if failure_count <= max_retries:
-                requeued = self.db.requeue(job.id, str(exc), wait_reason="retry_backoff")
+                requeued = self.db.requeue(job.id, message, wait_reason="retry_backoff")
                 if requeued:
-                    log.warning("Job %s transient error (%s); requeuing (failure %d/%d).", job.id[:8], exc, failure_count, max_retries)
+                    log.warning("Job %s transient error (%s); requeuing (failure %d/%d).", job.id[:8], message, failure_count, max_retries)
                 else:
                     self.db.mark_cancelled(job.id, "cancelled during retry")
             else:
-                self.db.mark_failed(job.id, str(exc), error_code="backend_error", error_retryable=True)
+                self.db.mark_failed(job.id, message, error_code="backend_error", error_retryable=True)
 
     async def handle_dashboard(self, request: web.Request) -> web.Response:
         return web.Response(text=DASHBOARD_HTML, content_type="text/html")
@@ -604,11 +664,15 @@ class LocalAIProxy:
             self._stream_waiters[job.id] = (done_future, resp)
             self.notify_work()
             try:
-                await asyncio.wait_for(done_future, timeout=self._queue_wait_timeout())
-            except asyncio.TimeoutError:
-                self.db.request_cancel(job.id, "queue wait timeout")
-                self._abort_if_current(job.id)
-                await self._emit_stream_error(resp, "queue_timeout", "Timed out waiting in idlellm queue")
+                while not done_future.done():
+                    await asyncio.wait((done_future,), timeout=self._queue_wait_timeout())
+                    # The queue limit covers waiting only, never a stream already running.
+                    if not done_future.done() and self._current_job_id != job.id:
+                        self.db.request_cancel(job.id, "queue wait timeout")
+                        await self._emit_stream_error(resp, "queue_timeout", "Timed out waiting in idlellm queue")
+                        break
+                if done_future.done():
+                    done_future.exception()  # Already reported to the client by the worker.
             except (Exception, asyncio.CancelledError):
                 pass
             finally:

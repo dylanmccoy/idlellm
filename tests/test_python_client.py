@@ -136,6 +136,9 @@ class PythonClientIntegrationTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(JobNotFoundError):
                 await asyncio.to_thread(orig_get, "missing-job-id")
 
+            # Pause so the worker cannot finish these jobs before they are cancelled.
+            p2.governor.effective_state = "paused"
+
             # Group cancel API smoke test
             g_sub = await asyncio.to_thread(
                 client2.submit,
