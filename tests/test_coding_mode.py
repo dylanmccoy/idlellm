@@ -8,9 +8,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import aiohttp
+import yaml
 
 import cli
-from backend_adapter import DirectBackendAdapter, RouterBackendAdapter
+from backend_adapter import (
+    DirectBackendAdapter, RouterBackendAdapter, launch_extra_args, profile_config, render_router_preset_ini,
+)
 from governor import ResourceGovernor
 from server import LocalAIProxy
 from tests.fake_backend import FakeLlamaBackend
@@ -159,7 +162,7 @@ class CodingModeTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_launch_presets_and_background_isolation(self):
         settings = [
             ("32k", 32768, "f16"), ("64k", 65536, "f16"), ("128k", 131072, "f16"),
-            ("256k-fp16", 262144, "f16"), ("256k-q8", 262144, "q8_0"), ("512k", 524288, "q8_0"),
+            ("128k-q8", 131072, "q8_0"), ("256k-fp16", 262144, "f16"), ("256k-q8", 262144, "q8_0"), ("512k", 524288, "q8_0"),
         ]
         for adapter in (DirectBackendAdapter, RouterBackendAdapter):
             gov = self.governor()
@@ -186,6 +189,43 @@ class CodingModeTests(unittest.IsolatedAsyncioTestCase):
                             self.assertIn(f"cache-type-k = {cache}", primary)
                             self.assertIn(f"cache-type-v = {cache}", primary)
                 await gov.stop_backend()
+
+    async def test_draft_model_follows_context_limit_in_both_adapters(self):
+        draft = Path(self.cfg["server"]["db_path"]).with_name("draft.gguf")
+        self.cfg["models"]["idle"]["draft"] = {
+            "path": str(draft), "max_ctx_size": 131072,
+            "extra_args": ["--spec-type", "draft-dflash", "--spec-draft-n-max", 7],
+        }
+        gov = self.governor()
+
+        def launched(key):
+            gov.set_override("coding" if key else "auto", key)
+            args = launch_extra_args(profile_config(self.cfg, "coding" if key else "idle"))
+            ini = render_router_preset_ini(self.cfg, coding=bool(key))
+            self.assertEqual("--spec-draft-model" in args, f"spec-draft-model = {draft}" in ini)
+            self.assertNotIn("spec-draft-model", ini.split("[qwen3-4b]")[1])
+            return args
+
+        with self.assertLogs("idlellm.backend", level="WARNING"):
+            self.assertNotIn("--spec-draft-model", launched("128k-q8"))
+        draft.write_bytes(b"GGUF-DRAFT-FAKE")
+        for key in (None, "32k", "128k-q8"):
+            with self.subTest(context=key):
+                self.assertEqual(launched(key)[-6:], [
+                    "--spec-draft-model", str(draft), "--spec-type", "draft-dflash", "--spec-draft-n-max", "7",
+                ])
+        for key in ("256k-fp16", "256k-q8", "512k"):
+            with self.subTest(context=key):
+                self.assertNotIn("--spec-draft-model", launched(key))
+
+    async def test_shipped_config_defaults_to_128k_q8_with_draft(self):
+        cfg = yaml.safe_load((Path(__file__).parent.parent / "config.yaml").read_text(encoding="utf-8"))
+        gov = ResourceGovernor(cfg, backend=self.adapter)
+        self.addCleanup(gov.close)
+        self.assertEqual(gov.coding_context, "128k-q8")
+        with patch("backend_adapter.os.path.exists", return_value=True):
+            for profile in ("idle", "coding"):
+                self.assertIn("draft-dflash", launch_extra_args(profile_config(cfg, profile)))
 
     async def test_cli_context_updates_status_without_loading_and_rejects_invalid_choices(self):
         proxy = LocalAIProxy(self.cfg)

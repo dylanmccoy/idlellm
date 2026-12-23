@@ -34,6 +34,22 @@ def profile_config(cfg: dict[str, Any], profile: str) -> dict[str, Any]:
     return {**primary, **overrides}
 
 
+def launch_extra_args(m_cfg: dict[str, Any]) -> list[str]:
+    """Return `extra_args` plus the draft model's flags when it fits this context.
+
+    Speculative decoding only changes speed, so a missing draft file or a context
+    too large to share VRAM with it falls back to plain decoding.
+    """
+    args = [str(a) for a in m_cfg.get("extra_args") or []]
+    draft = m_cfg.get("draft")
+    if not draft or int(m_cfg["ctx_size"]) > draft.get("max_ctx_size", float("inf")):
+        return args
+    if not os.path.exists(draft["path"]):
+        log.warning("Draft model missing, continuing without it: %s", draft["path"])
+        return args
+    return [*args, "--spec-draft-model", draft["path"], *(str(a) for a in draft.get("extra_args") or [])]
+
+
 @dataclass(frozen=True)
 class ActiveBackendInfo:
     """Snapshot of the currently loaded backend state."""
@@ -148,8 +164,7 @@ class DirectBackendAdapter(BackendAdapter):
             ]
             if m_cfg.get("jinja", True):
                 cmd.append("--jinja")
-            for arg in m_cfg.get("extra_args", []):
-                cmd.append(str(arg))
+            cmd.extend(launch_extra_args(m_cfg))
 
             os.makedirs(srv_cfg["log_dir"], exist_ok=True)
             log_path = os.path.join(srv_cfg["log_dir"], f"llama-server-{profile}.log")
@@ -264,7 +279,7 @@ def render_router_preset_ini(cfg: dict[str, Any], *, coding: bool = False) -> st
         lines.append(f"parallel = {m_cfg.get('parallel', 1)}")
         jinja_val = m_cfg.get("jinja", True)
         lines.append(f"jinja = {'true' if jinja_val else 'false'}")
-        extra = m_cfg.get("extra_args") or []
+        extra = launch_extra_args(m_cfg)
         i = 0
         while i < len(extra):
             tok = str(extra[i])
